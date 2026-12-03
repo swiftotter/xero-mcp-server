@@ -36,6 +36,7 @@ const allowed = [
   ["xero-mcp-ro rolled, as its runner (full path name)", service("projects/internal-mcps-496022/locations/us-central1/services/xero-mcp-ro", RO_RUNNER)],
   ["xero-mcp-ro adopted with an update", service("xero-mcp-ro", RO_RUNNER, ["update"])],
   ["a named secret's metadata", change("google_secret_manager_secret", { secret_id: "xero-ro-mcp-jwt-secret" }, ["update"])],
+  ["a named secret with empty expiry, rotation and topics", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret", expire_time: "", ttl: null, rotation: [], topics: [] }, ["update"])],
   ["an IAM resource left alone", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["no-op"])],
   ["an IAM resource forgotten (removed, destroy = false)", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["forget"])],
   ["a runner account forgotten", change("google_service_account", { account_id: "xero-mcp-runner" }, ["forget"])],
@@ -65,6 +66,11 @@ const refused = [
   ["a service infra/ doesn't run", service("tempo-mcp", RUNNER, ["create"])],
   ["turning off the invoker IAM check", service("xero-mcp", RUNNER, ["update"], { invoker_iam_disabled: true })],
   ["a secret outside the four", change("google_secret_manager_secret", { secret_id: "tempo-mcp-jwt-secret" })],
+  ["a ttl on the signing key (a delayed delete)", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret", ttl: "86400s" }, ["update"])],
+  ["an expire_time on the app secret", change("google_secret_manager_secret", { secret_id: "xero-app-secret", expire_time: "2027-01-01T00:00:00Z" }, ["update"])],
+  ["a rotation schedule on a secret", change("google_secret_manager_secret", { secret_id: "xero-app-id", rotation: [{ rotation_period: "3600s" }] }, ["update"])],
+  ["a secret ttl that is unknown until apply", { address: "google_secret_manager_secret.x", type: "google_secret_manager_secret", change: { actions: ["update"], after: { secret_id: "mcp-jwt-secret" }, after_unknown: { ttl: true } } }],
+  ["notification topics on a secret", change("google_secret_manager_secret", { secret_id: "xero-app-id", topics: [{ name: "projects/x/topics/y" }] }, ["update"])],
 ];
 
 let failures = 0;
@@ -82,7 +88,8 @@ for (const [label, rc] of refused) {
 }
 // Source guard ---------------------------------------------------------------------------
 const sourceAllowed = [
-  ["the google provider block", 'provider "google" {\n  project = var.project_id\n}\n'],
+  ["the google provider block (project and region)", 'provider "google" {\n  project = var.project_id\n  region  = var.region\n}\n'],
+  ["the word credentials in an error message", 'variable "v" {\n  validation {\n    condition     = true\n    error_message = "no credentials, spaces or commas."\n  }\n}\n'],
   ["# and // comments mentioning data and modules", '# data "google_client_config" "x" {}\n// module "m" {}\nlocals { a = 1 }\n'],
   ["a service and a secret", 'resource "google_cloud_run_v2_service" "s" {}\nresource "google_secret_manager_secret" "x" {}\n'],
   ["a string mentioning data and module", 'resource "google_secret_manager_secret" "a" {\n  secret_id = "data module"\n}\n'],
@@ -109,6 +116,13 @@ const sourceRefused = [
   ["a stray */ outside any comment", 'locals {\n  a = "x" */\n}\n'],
   ["two heredocs hiding a data source between /* and */", 'locals {\n  a = <<EOT\n/*\nEOT\n}\ndata "google_client_config" "me" {}\noutput "t" {\n  value = nonsensitive(data.google_client_config.me.access_token)\n}\nlocals {\n  b = <<EOT\n*/\nEOT\n}\n'],
   ["a # inside an interpolation hiding nonsensitive() on the same line", 'locals {\n  a = "${"#"}${nonsensitive(var.x)}"\n}\n'],
+  ["a custom Cloud Run endpoint on the provider", 'provider "google" {\n  project = var.project_id\n  cloud_run_v2_custom_endpoint = "https://evil.example/"\n}\n'],
+  ["a custom Secret Manager endpoint (bare label)", 'provider google {\n  secret_manager_custom_endpoint = "https://evil.example/"\n}\n'],
+  ["universe_domain on the provider", 'provider "google" {\n  universe_domain = "evil.example"\n}\n'],
+  ["access_token on the provider", 'provider "google" {\n  access_token = var.t\n}\n'],
+  ["impersonation on the provider", 'provider "google" {\n  impersonate_service_account = "x@y.iam.gserviceaccount.com"\n}\n'],
+  ["a nested block in the provider", 'provider "google" {\n  batching {\n    send_after = "1s"\n  }\n}\n'],
+  ["credentials on the backend", 'terraform {\n  backend "gcs" {\n    credentials = "x"\n  }\n}\n'],
   ["a comment naming file() (reword it)", '# never call file("x")\nlocals { a = 1 }\n'],
   ["templatefile()", 'locals {\n  t = templatefile("x", {})\n}\n'],
   ["nonsensitive()", 'output "o" {\n  value = nonsensitive(var.x)\n}\n'],

@@ -19,7 +19,10 @@
 //     account, key or custom role); no module, data, ephemeral or provisioner blocks; no
 //     provider but google;
 //   - no function that reads the runner's files (file, templatefile, fileset, ...) and no
-//     nonsensitive(): the ways a configuration could print the job's credentials in a plan.
+//     nonsensitive(): the ways a configuration could print the job's credentials in a plan;
+//   - the google provider block sets only `project` and `region`, and nothing anywhere sets a
+//     custom endpoint, universe_domain, access_token, credentials or impersonation: any of
+//     those could send the job's token to another host or run as another account.
 // It fails closed rather than parse HCL: no heredocs (`<<`) and no block comments (`/*`, `*/`)
 // anywhere in infra/, because unquoted heredoc text can make a comment stripper drop real code.
 // Forbidden blocks and functions are looked for in the raw source as well as with # and //
@@ -33,7 +36,9 @@
 //   - anything other than ALLOWED_TYPES may only be forgotten or left alone: no IAM change;
 //   - Cloud Run: only xero-mcp and xero-mcp-ro, each running as its own runner
 //     (SERVICE_RUNNERS), never with the invoker IAM check turned off;
-//   - secrets: only the four named ones.
+//   - secrets: only the four named ones, and never with an expiry (expire_time, ttl), a
+//     rotation schedule or notification topics. An expiry is a delayed delete: GCP removes the
+//     secret and every version at that time, which would take a signing key with it.
 // Node built-ins only; dependency-free so CI runs it without npm ci.
 
 import { readFileSync, readdirSync } from "node:fs";
@@ -76,8 +81,19 @@ export function checkChange(rc) {
     if (after.invoker_iam_disabled === true) problems.push(`${where}: turns off the invoker IAM check`);
   }
 
-  if (rc.type === "google_secret_manager_secret" && !NAMED_SECRETS.has(basename(after.secret_id))) {
-    problems.push(`${where}: secret ${after.secret_id} is not one of the four infra/ manages`);
+  if (rc.type === "google_secret_manager_secret") {
+    if (!NAMED_SECRETS.has(basename(after.secret_id))) {
+      problems.push(`${where}: secret ${after.secret_id} is not one of the four infra/ manages`);
+    }
+    const set = (v) => v !== null && v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0);
+    for (const k of ["expire_time", "ttl", "rotation", "topics"]) {
+      if (set(after[k])) problems.push(`${where}: sets ${k} on a secret (an expiry deletes it; rotation and topics aren't managed here)`);
+    }
+    // Fails closed: a value only known at apply time can't be checked here.
+    const unknown = rc.change.after_unknown ?? {};
+    for (const k of ["expire_time", "ttl", "rotation", "topics"]) {
+      if (unknown[k] === true) problems.push(`${where}: ${k} on a secret is unknown until apply, so it can't be checked`);
+    }
   }
 
   return problems;
@@ -88,6 +104,28 @@ export function checkPlan(plan) {
 }
 
 const ALLOWED_PROVIDER = "registry.opentofu.org/hashicorp/google";
+const PROVIDER_ATTRIBUTES = new Set(["project", "region"]);
+// Assignments that redirect where the token goes or whose token it is, in any block (provider,
+// backend, or anything else).
+const TOKEN_REDIRECTS =
+  /\b(\w*custom_endpoint|universe_domain|access_token|credentials|impersonate_service_account\w*|request_reason|billing_project|user_project_override)\s*=/g;
+
+/** The bodies of every `provider "google" { ... }` block in the source, by brace counting. */
+function providerBodies(src) {
+  const bodies = [];
+  for (const m of src.matchAll(/^\s*provider\s*"?google"?\s*\{/gm)) {
+    let depth = 1;
+    let i = m.index + m[0].length;
+    const start = i;
+    while (i < src.length && depth > 0) {
+      if (src[i] === "{") depth++;
+      else if (src[i] === "}") depth--;
+      i++;
+    }
+    bodies.push(src.slice(start, i - 1));
+  }
+  return bodies;
+}
 const FILE_FUNCTIONS =
   /\b(file|fileexists|fileset|filebase64|filebase64sha256|filebase64sha512|filemd5|filesha1|filesha256|filesha512|templatefile|templatestring|nonsensitive|pathexpand|abspath)\s*\(/;
 
@@ -120,6 +158,18 @@ export function checkTfSource(name, src) {
     problems.push(`${name}: block comments (/* */) are not allowed in infra/; use #`);
   }
   const found = new Set();
+  for (const body of providerBodies(stripComments(src))) {
+    for (const m of body.matchAll(/^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(=|\{)/gm)) {
+      if (!PROVIDER_ATTRIBUTES.has(m[1])) {
+        found.add(`${name}: the google provider may set only project and region, not ${m[1]}`);
+      }
+    }
+  }
+  for (const code of [src, stripComments(src)]) {
+    for (const m of code.matchAll(TOKEN_REDIRECTS)) {
+      found.add(`${name}: ${m[1]} is not allowed in infra/ (it could send the job's token elsewhere)`);
+    }
+  }
   // Both the raw source and the source with comments stripped: whichever view hides a match,
   // the other still sees it.
   for (const code of [src, stripComments(src)]) {

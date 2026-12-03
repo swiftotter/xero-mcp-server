@@ -91,6 +91,32 @@ PROJECT_NUMBER=$(gcloud projects describe "$PROJECT" --format='value(projectNumb
 # org (repository_owner_id 867367) and maps repository and repo_env_ref = <repo id>/<env>/<ref>.
 # Nothing about it changes here.
 POOL_ID="projects/${PROJECT_NUMBER}/locations/global/workloadIdentityPools/github"
+
+# Fail closed on the shared pool before trusting it: its provider must admit only the swiftotter
+# org, and map the attributes the bindings below use. Read-only; nothing here changes it.
+check_wif_provider() {
+  local cond mapping
+  cond=$(gcloud iam workload-identity-pools providers describe github --workload-identity-pool=github \
+    --location=global --project="$PROJECT" --format='value(attributeCondition)') || return 1
+  mapping=$(gcloud iam workload-identity-pools providers describe github --workload-identity-pool=github \
+    --location=global --project="$PROJECT" --format='json(attributeMapping)') || return 1
+  if [[ "$cond" != *repository_owner_id*867367* || "$cond" == *"||"* ]]; then
+    echo "The github provider's attributeCondition (${cond:-none}) does not limit sign-in to the swiftotter org (867367)." >&2
+    return 2
+  fi
+  if [[ "$mapping" != *attribute.repository* || "$mapping" != *attribute.repo_env_ref* ]]; then
+    echo "The github provider does not map attribute.repository and attribute.repo_env_ref." >&2
+    return 2
+  fi
+  echo "+ (github WIF provider admits only the swiftotter org: ${cond})"
+}
+if ! check_wif_provider; then
+  if $EXECUTE; then
+    echo "Stopping: the WIF provider must be checked before anything here relies on it." >&2
+    exit 1
+  fi
+  echo "+ (could not verify the github WIF provider; --execute stops here until it can)"
+fi
 SECRETS="projects/${PROJECT_NUMBER}/secrets"
 
 # 1. APIs. Enabled here, not by CI, so a merged change can't switch a service on or off.
@@ -128,6 +154,18 @@ run gcloud iam service-accounts create "${SVC}-tofu-plan" --project="$PROJECT" \
   --display-name="CI: tofu plan for xero-mcp pull requests (read-only)"
 run gcloud iam service-accounts create xero-ro-mcp-runner --project="$PROJECT" \
   --display-name="xero-mcp-ro Cloud Run runner"
+# Any branch of this repo can sign in as the plan account, so it must hold nothing at project
+# level but the one conditioned read below. If it already existed with more, stop: remove
+# those grants by hand first, after checking why they are there.
+if $EXECUTE; then
+  extra=$(gcloud projects get-iam-policy "$PROJECT" --flatten='bindings[].members' \
+    --filter="bindings.members:serviceAccount:${PLAN_SA}" --format='value(bindings.role)' |
+    grep -v "^projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer$" || true)
+  if [ -n "$extra" ]; then
+    echo "${PLAN_SA} holds project roles it must not: ${extra//$'\n'/, }" >&2
+    exit 1
+  fi
+fi
 
 # 4. Who may sign in as the CI accounts.
 #    - plan: any workflow in this repo, including pull requests. It only reads.
