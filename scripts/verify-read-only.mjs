@@ -23,6 +23,10 @@
 //      "true" are refused); an empty allowlist refuses everyone.
 //   6. An accepted sign-in stores the refresh token under xero-ro-refresh-token-
 //      and issues tokens carrying mode:"ro".
+//   6b. The allowlist is re-checked on every refresh and /mcp call: once a user's
+//      id (or, for one admitted by verified email, that email) leaves the list,
+//      their existing refresh and access tokens are refused. A user admitted by
+//      email carries the email's sha256 hash in the token for that check.
 //   Tools
 //   7. ToolFactory in read-only mode registers exactly the 8 read tools, all
 //      annotated read-only, none with a `confirm` argument; no write tool and no
@@ -220,6 +224,64 @@ async function attempt({ tokenResponse, userinfo, allowlist }) {
   c.assert(jwt.decode(ok.tokens.access_token)?.mode === "ro" && jwt.decode(ok.tokens.refresh_token)?.mode === "ro", "6. issued tokens carry mode:\"ro\"");
 }
 
+// ------------------------------------------------- 6b: removal ends access
+// Two services sharing a key: one with the user listed, one after the PR that removes them.
+async function signedInThenRemoved({ userinfo, before, after }) {
+  const h = await roHarness(before);
+  const later = await roHarness(after);
+  try {
+    h.xero.tokenResponse = { ...h.xero.tokenResponse, scope: RO_SCOPE_STRING };
+    if (userinfo) h.xero.userinfo = userinfo;
+    const { tokens, clientId } = await fullSignIn(h);
+    const client = { client_id: clientId };
+    const outcome = async (fn) => fn().then(() => "accepted", (e) => `refused: ${e.message}`);
+    return {
+      tokens,
+      stillListed: {
+        refresh: await outcome(() => h.provider.exchangeRefreshToken(client, tokens.refresh_token)),
+        access: await outcome(() => h.provider.verifyAccessToken(tokens.access_token)),
+        reissued: await h.provider.exchangeRefreshToken(client, tokens.refresh_token).catch(() => null),
+      },
+      removed: {
+        refresh: await outcome(() => later.provider.exchangeRefreshToken(client, tokens.refresh_token)),
+        access: await outcome(() => later.provider.verifyAccessToken(tokens.access_token)),
+      },
+    };
+  } finally {
+    await h.close();
+    await later.close();
+  }
+}
+
+{
+  const byId = await signedInThenRemoved({
+    before: { xeroUserIds: ["user-1"], emails: [] },
+    after: { xeroUserIds: ["someone-else"], emails: [] },
+  });
+  c.assert(byId.stillListed.refresh === "accepted" && byId.stillListed.access === "accepted", "6b. a listed user's refresh and access tokens are accepted", JSON.stringify(byId.stillListed));
+  c.assert(/no longer allowed/.test(byId.removed.refresh), "6b. once the id is removed from the allowlist, refresh is refused", byId.removed.refresh);
+  c.assert(/no longer allowed/.test(byId.removed.access), "6b. ...and so is the access token on /mcp", byId.removed.access);
+
+  const viaEmail = { xero_userid: "ops-agent-id", email: "Ops-Agents@SwiftOtter.com", email_verified: true };
+  const byEmail = await signedInThenRemoved({
+    userinfo: viaEmail,
+    before: { xeroUserIds: [], emails: ["ops-agents@swiftotter.com"] },
+    after: { xeroUserIds: [], emails: ["someone@swiftotter.com"] },
+  });
+  const claims = jwt.decode(byEmail.tokens.refresh_token);
+  c.assert(byEmail.stillListed.refresh === "accepted" && byEmail.stillListed.access === "accepted", "6b. a user admitted by verified email keeps access while the email is listed", JSON.stringify(byEmail.stillListed));
+  c.assert(typeof jwt.decode(byEmail.stillListed.reissued?.refresh_token ?? "")?.ro_email_sha256 === "string", "6b. ...and a refreshed token still carries the email hash");
+  c.assert(/no longer allowed/.test(byEmail.removed.refresh) && /no longer allowed/.test(byEmail.removed.access), "6b. once the email is removed, its refresh and access tokens are refused", JSON.stringify(byEmail.removed));
+  c.assert(/^[0-9a-f]{64}$/.test(claims?.ro_email_sha256 ?? ""), "6b. the token's email claim is a sha256 hash, not the address", JSON.stringify(claims));
+
+  const pinnedLater = await signedInThenRemoved({
+    userinfo: viaEmail,
+    before: { xeroUserIds: [], emails: ["ops-agents@swiftotter.com"] },
+    after: { xeroUserIds: ["ops-agent-id"], emails: [] },
+  });
+  c.assert(pinnedLater.removed.refresh === "accepted" && pinnedLater.removed.access === "accepted", "6b. a user moved from the email list to a pinned id keeps access", JSON.stringify(pinnedLater.removed));
+}
+
 // ---------------------------------------------------------------- 7: tool registration
 function capture(mode) {
   const tools = [];
@@ -319,7 +381,8 @@ function boot(env, port) {
     {
       READ_ONLY: "1",
       MCP_RO_JWT_SECRET: signingKey,
-      READ_ONLY_ALLOWED_EMAILS: "ops-agents@swiftotter.com",
+      // The token below is minted for ro-e2e-user; /mcp re-checks the allowlist (6b).
+      READ_ONLY_ALLOWED_XERO_USER_IDS: "ro-e2e-user",
       MCP_REVOCATION_CHECK: "disabled-for-local-testing",
     },
     port,

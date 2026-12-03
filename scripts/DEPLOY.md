@@ -105,7 +105,7 @@ SUB=<their-xero-userid>
 gcloud secrets delete "xero-refresh-token-${SUB}" --project=internal-mcps-496022
 ```
 
-To end their sessions now rather than when the access token expires (up to 1 hour), also revoke them: see README > Revoking a user. That refuses every token issued to them before the revocation within 60 seconds, on `/mcp` as well as on refresh. For `xero-mcp-ro`, use the `xero-ro-refresh-token-` and `mcp-revoke-xero-ro-` names, and remove them from `ro_allowed_emails` / `ro_allowed_xero_user_ids` in `infra/variables.tf` by PR.
+To end their sessions now rather than when the access token expires (up to 1 hour), also revoke them: see README > Revoking a user. That refuses every token issued to them before the revocation within 60 seconds, on `/mcp` as well as on refresh. For `xero-mcp-ro`, use the `xero-ro-refresh-token-` and `mcp-revoke-xero-ro-` names, and remove them from `ro_allowed_emails` / `ro_allowed_xero_user_ids` in `infra/variables.tf` by PR. The read-only service re-checks that list on every refresh and `/mcp` call, so the PR alone also ends their access once it deploys.
 
 Without a revocation their access token keeps working until it expires. The next refresh tries to read the deleted secret, fails, and Claude Desktop has to re-authorize, at which point Xero rejects them (assuming you also revoked their Xero org access, which is the real source of truth).
 

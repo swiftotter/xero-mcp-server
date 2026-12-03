@@ -104,10 +104,16 @@ type IssuedCode = {
   codeChallenge: string;
   redirectUri: string;
   scopes?: string[];
+  /** Read-only mode, admitted by a verified email: its hash, carried into the tokens. */
+  roEmailHash?: string;
   createdAt: number;
 };
 
-/** A sign-in we refuse on purpose. Shown to the person in the browser as-is. */
+/** The allowlist's form of an email in a token: sha256 of the trimmed, lower-cased address. */
+function emailHash(email: string): string {
+  return createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
+}
+
 /** An email from Xero, safe to put in a text/plain page and a log line: one line, bounded. */
 function displayableEmail(email: unknown): string {
   if (typeof email !== "string" || !email.trim()) return "(none reported)";
@@ -115,6 +121,7 @@ function displayableEmail(email: unknown): string {
   return email.trim().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 254);
 }
 
+/** A sign-in we refuse on purpose. Shown to the person in the browser as-is. */
 export class SignInRefusedError extends Error {
   constructor(message: string) {
     super(message);
@@ -340,6 +347,7 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
   private readonly revocation: RevocationChecker | null;
   private readonly allowedUserIds: ReadonlySet<string>;
   private readonly allowedEmails: ReadonlySet<string>;
+  private readonly allowedEmailHashes: ReadonlySet<string>;
   private readonly fetchImpl: typeof fetch;
   private readonly xeroScopes: readonly string[];
 
@@ -362,6 +370,7 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
     this.allowedEmails = new Set(
       (config.readOnlyAllowlist?.emails ?? []).map((e) => e.trim().toLowerCase()),
     );
+    this.allowedEmailHashes = new Set([...this.allowedEmails].map(emailHash));
     this.fetchImpl = config.fetchImpl ?? fetch;
     this.xeroScopes = xeroScopesFor(this.mode);
     setInterval(() => this.evictExpired(), 60_000).unref();
@@ -561,7 +570,7 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
       throw new Error("invalid_grant");
     }
 
-    return this.issueTokens(client.client_id, issued.sub, issued.name);
+    return this.issueTokens(client.client_id, issued.sub, issued.name, issued.roEmailHash);
   }
 
   async exchangeRefreshToken(
@@ -602,8 +611,13 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
         throw new InvalidGrantError("Refresh token has been revoked");
       }
     }
+    if (!this.stillAllowedReadOnly(payload)) {
+      console.error("[oauth] exchangeRefreshToken: refused, no longer on the read-only allowlist", { sub: payload.sub });
+      throw new InvalidGrantError("This Xero user is no longer allowed to use the read-only service");
+    }
     const name = typeof payload.name === "string" ? payload.name : "Unknown user";
-    return this.issueTokens(client.client_id, payload.sub, name);
+    const roEmailHash = typeof payload.ro_email_sha256 === "string" ? payload.ro_email_sha256 : undefined;
+    return this.issueTokens(client.client_id, payload.sub, name, roEmailHash);
   }
 
   async verifyAccessToken(token: string): Promise<AuthInfo> {
@@ -635,6 +649,10 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
       console.error("[oauth] verifyAccessToken: mode claim mismatch", { mode: this.mode });
       throw new InvalidTokenError("Token was issued by a different service");
     }
+    if (!this.stillAllowedReadOnly(payload)) {
+      console.error("[oauth] verifyAccessToken: refused, no longer on the read-only allowlist", { sub: payload.sub });
+      throw new InvalidTokenError("This Xero user is no longer allowed to use the read-only service");
+    }
     if (this.revocation) {
       let verdict;
       try {
@@ -665,6 +683,20 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
         name: typeof payload.name === "string" ? payload.name : "Unknown user",
       },
     };
+  }
+
+  /**
+   * Read-only mode re-checks the allowlist on every refresh and every /mcp call, not only at
+   * sign-in, so removing a user from it by pull request ends their access on the next deploy
+   * (within the access token's lifetime at most). The token's xero_userid must still be listed,
+   * or, for a user admitted by a verified email, that email (carried as a hash) must still be.
+   * The full server has no allowlist and always passes.
+   */
+  private stillAllowedReadOnly(payload: jwt.JwtPayload): boolean {
+    if (this.mode !== "ro") return true;
+    if (typeof payload.sub === "string" && this.allowedUserIds.has(payload.sub)) return true;
+    const hash = payload.ro_email_sha256;
+    return typeof hash === "string" && this.allowedEmailHashes.has(hash);
   }
 
   /**
@@ -810,6 +842,11 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
     }
 
     const name = resolveDisplayName(userinfo);
+    // Admitted by email, not id: carry the email's hash so refresh and /mcp can re-check it.
+    const roEmailHash =
+      this.mode === "ro" && !this.allowedUserIds.has(sub) && typeof userinfo.email === "string"
+        ? emailHash(userinfo.email)
+        : undefined;
 
     await this.persistXeroRefreshToken(sub, tokens.refresh_token);
 
@@ -822,6 +859,7 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
       codeChallenge: pending.claudeCodeChallenge,
       redirectUri: pending.claudeRedirectUri,
       scopes: pending.claudeScopes,
+      roEmailHash,
       createdAt: Date.now(),
     });
 
@@ -891,9 +929,13 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
     clientId: string,
     sub: string,
     name: string,
+    roEmailHash?: string,
   ): OAuthTokens {
     const now = Math.floor(Date.now() / 1000);
-    const modeClaim = this.mode === "ro" ? { mode: READ_ONLY_MODE_CLAIM } : {};
+    const modeClaim =
+      this.mode === "ro"
+        ? { mode: READ_ONLY_MODE_CLAIM, ...(roEmailHash ? { ro_email_sha256: roEmailHash } : {}) }
+        : {};
     const accessToken = jwt.sign(
       {
         sub,

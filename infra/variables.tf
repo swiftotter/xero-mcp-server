@@ -39,7 +39,8 @@ variable "ro_image" {
 # The primary gate is the Xero user id, which Xero assigns and nobody signing in can choose.
 # To admit a user (ops-agents@swiftotter.com first): they Connect, the sign-in is refused, and
 # the refusal page and the [oauth] log line show their xero_userid and email. Check the email,
-# add the id here by pull request, and they Connect again.
+# add the id here by pull request, and they Connect again. Removing an id ends that user's
+# access once the change deploys: refresh and /mcp re-check this list, not only sign-in.
 variable "ro_allowed_xero_user_ids" {
   type    = list(string)
   default = []

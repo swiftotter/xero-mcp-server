@@ -23,7 +23,7 @@ A second Cloud Run service, `xero-mcp-ro`, runs the same image with `READ_ONLY=1
 
 - **It asks Xero for read scopes only, and refuses anything more.** Exactly `openid profile email offline_access accounting.contacts.read accounting.settings.read accounting.invoices.read accounting.manualjournals.read accounting.reports.balancesheet.read`. If the grant Xero returns at `/callback` contains any other scope, or doesn't say which scopes it holds, sign-in is refused and nothing is stored. Scope names per [Xero's scopes guide](https://developer.xero.com/documentation/guides/oauth2/scopes/): credit notes are read under `accounting.invoices.read`, accounts and tracking categories under `accounting.settings.read`.
 - **It has 8 tools, all read-only:** `get-contact`, `list-contacts`, `list-accounts`, `list-tracking-categories`, `list-invoices`, `list-credit-notes`, `list-manual-journals`, `list-report-balance-sheet`.
-- **Only allowlisted Xero users can sign in, and it fails closed.** The allowlist is checked at `/callback`, before any token is stored or issued, and set in `infra/variables.tf`. It starts empty, so nobody can sign in until an id is pinned.
+- **Only allowlisted Xero users can sign in, and it fails closed.** The allowlist is checked at `/callback`, before any token is stored or issued, and again on every refresh and every `/mcp` call, so taking someone off it ends their access as soon as the change deploys. It is set in `infra/variables.tf` and starts empty, so nobody can sign in until an id is pinned.
   - The primary gate is `READ_ONLY_ALLOWED_XERO_USER_IDS` (`ro_allowed_xero_user_ids`). Xero assigns the id, and nobody signing in can choose it.
   - `READ_ONLY_ALLOWED_EMAILS` matches only when Xero reports `email_verified` as `true`, which Xero doesn't appear to send. Anyone can create a Xero login with any address.
 
@@ -57,7 +57,7 @@ date -u +%Y-%m-%dT%H:%M:%SZ | gcloud secrets versions add "${PREFIX}${SUB}" \
   --project=internal-mcps-496022 --data-file=-
 ```
 
-The value is a UTC time (or epoch seconds), read from stdin, so nothing lands in shell history. Revoking ends their current sessions. They can sign in again afterwards unless you also remove their Xero access or, for `xero-mcp-ro`, take them off the allowlist. To lift a revocation, delete the secret (`gcloud secrets delete "${PREFIX}${SUB}" --project=internal-mcps-496022`). Don't disable its version: a revocation that can't be read fails closed, so the user would get errors rather than access.
+The value is a UTC time (or epoch seconds), read from stdin, so nothing lands in shell history. Revoking ends their current sessions. They can sign in again afterwards unless you also remove their Xero access or, for `xero-mcp-ro`, take them off the allowlist. On `xero-mcp-ro`, taking them off the allowlist alone also ends their sessions once it deploys; revoke as well when you can't wait for the deploy. To lift a revocation, delete the secret (`gcloud secrets delete "${PREFIX}${SUB}" --project=internal-mcps-496022`). Don't disable its version: a revocation that can't be read fails closed, so the user would get errors rather than access.
 
 Each runner can read only its own service's revocation secrets. If Secret Manager can't answer (anything but "no such secret"), the request is refused rather than allowed.
 
