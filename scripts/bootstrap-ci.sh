@@ -48,6 +48,11 @@ for arg in "$@"; do
 done
 
 if $EXECUTE; then
+  tools="gcloud jq openssl tofu"
+  if $FINISH; then tools="$tools gh"; fi
+  for tool in $tools; do
+    command -v "$tool" >/dev/null || { echo "needs ${tool} on PATH" >&2; exit 1; }
+  done
   echo "Running as $(gcloud config get-value account 2>/dev/null) against ${PROJECT}."
   read -r -p "Continue? [y/N] " ok
   [[ "$ok" == y || "$ok" == Y ]] || exit 1
@@ -122,7 +127,8 @@ SECRETS="projects/${PROJECT_NUMBER}/secrets"
 # 1. APIs. Enabled here, not by CI, so a merged change can't switch a service on or off.
 run gcloud services enable --project="$PROJECT" \
   run.googleapis.com secretmanager.googleapis.com artifactregistry.googleapis.com \
-  storage.googleapis.com iamcredentials.googleapis.com sts.googleapis.com
+  storage.googleapis.com iamcredentials.googleapis.com sts.googleapis.com \
+  cloudasset.googleapis.com
 
 # 2. Tofu state: private and versioned. Project viewers (every MCP's plan account among them)
 #    can't read it: Google's default projectViewer/projectEditor bindings are removed.
@@ -321,6 +327,34 @@ run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$
   --role="projects/${PROJECT}/roles/xeroMcpSecretMetadataEditor" --condition-from-file="$cond"
 run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PLAN_SA}" \
   --role="projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer" --condition-from-file="$cond"
+
+# 8b. Any branch of this repo can sign in as the plan account and run its own code there, so the
+#     plan account's grants are the only boundary. Check every binding it holds anywhere in the
+#     project (services, buckets, secrets, the project), not just project roles, against the
+#     four above, and stop on anything else. Read-only (Cloud Asset Inventory). The index can lag
+#     a few minutes behind a new grant, which can only hide an expected one, never add one.
+PLAN_SA_ALLOWED="^//run\.googleapis\.com/projects/(${PROJECT}|${PROJECT_NUMBER})/locations/${REGION}/services/(${SVC}|${RO_SVC}) roles/run\.viewer$
+^//storage\.googleapis\.com/${STATE_BUCKET} roles/storage\.objectViewer$
+^//cloudresourcemanager\.googleapis\.com/projects/(${PROJECT}|${PROJECT_NUMBER}) projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer$"
+if $EXECUTE; then
+  if ! bindings=$(gcloud asset search-all-iam-policies --scope="projects/${PROJECT}" \
+      --query="policy:\"serviceAccount:${PLAN_SA}\"" --format=json |
+      jq -r --arg m "serviceAccount:${PLAN_SA}" \
+        '.[] | .resource as $r | (.policy.bindings // [])[] | select((.members // []) | index($m)) | "\($r) \(.role)"'); then
+    echo "Could not list ${PLAN_SA}'s grants with Cloud Asset Inventory; not trusting it. Check your access (cloudasset.assets.searchAllIamPolicies) and re-run." >&2
+    exit 1
+  fi
+  extra=$(grep -Ev "$PLAN_SA_ALLOWED" <<<"$bindings" | grep -v '^$' || true)
+  if [ -n "$extra" ]; then
+    echo "${PLAN_SA} holds grants it must not (resource, role):" >&2
+    echo "$extra" >&2
+    echo "Remove them by hand after checking why they are there, then re-run." >&2
+    exit 1
+  fi
+  echo "+ ${PLAN_SA} holds only its four expected grants"
+else
+  echo "+ gcloud asset search-all-iam-policies --scope=projects/${PROJECT} --query='policy:\"serviceAccount:${PLAN_SA}\"'   # stop on any grant but the four above"
+fi
 
 # 9. --finish: the deployer's access from before infra/, and its JSON keys. Project-wide Run
 #    Admin (which includes changing who may invoke any service), Artifact Registry Writer,

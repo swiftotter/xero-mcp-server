@@ -27,8 +27,17 @@ const RO_RUNNER = "xero-ro-mcp-runner@internal-mcps-496022.iam.gserviceaccount.c
 const P = "projects/1074937591843/secrets";
 
 const change = (type, after, actions = ["create"], address = `${type}.x`) => ({ address, type, change: { actions, after } });
-const service = (name, sa, actions = ["update"], extra = {}) =>
-  change("google_cloud_run_v2_service", { name, template: [{ service_account: sa }], ...extra }, actions);
+// A secret env var as the plan JSON shows it.
+const secretEnv = (name, secret) => ({ name, value: "", value_source: [{ secret_key_ref: [{ secret, version: "latest" }] }] });
+const RO_ENV = [
+  { name: "READ_ONLY", value: "1", value_source: [] },
+  secretEnv("XERO_APP_CLIENT_ID", "xero-app-id"),
+  secretEnv("XERO_APP_CLIENT_SECRET", "xero-app-secret"),
+  secretEnv("MCP_RO_JWT_SECRET", "xero-ro-mcp-jwt-secret"),
+];
+const service = (name, sa, actions = ["update"], extra = {}, env = basenameOf(name) === "xero-mcp-ro" ? RO_ENV : [], volumes = []) =>
+  change("google_cloud_run_v2_service", { name, template: [{ service_account: sa, containers: [{ env }], volumes }], ...extra }, actions);
+function basenameOf(n) { return n.split("/").pop(); }
 const projectIam = (role, member, expression, actions) =>
   change("google_project_iam_member", { role, member: `serviceAccount:${member}`, condition: expression ? [{ expression, title: "t" }] : [] }, actions);
 
@@ -36,6 +45,7 @@ const allowed = [
   ["xero-mcp rolled, as its runner", service("xero-mcp", RUNNER)],
   ["xero-mcp-ro rolled, as its runner (full path name)", service("projects/internal-mcps-496022/locations/us-central1/services/xero-mcp-ro", RO_RUNNER)],
   ["xero-mcp-ro adopted with an update", service("xero-mcp-ro", RO_RUNNER, ["update"])],
+  ["xero-mcp-ro left alone (no-op), whatever its env", service("xero-mcp-ro", RO_RUNNER, ["no-op"], {}, [])],
   ["a named secret's metadata", change("google_secret_manager_secret", { secret_id: "xero-ro-mcp-jwt-secret" }, ["update"])],
   ["a named secret with empty expiry, rotation and topics", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret", expire_time: "", ttl: null, rotation: [], topics: [] }, ["update"])],
   ["an IAM resource left alone", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["no-op"])],
@@ -65,6 +75,15 @@ const refused = [
   ["xero-mcp running as the RO runner", service("xero-mcp", RO_RUNNER)],
   ["a service on the default compute account", service("xero-mcp", "")],
   ["a service infra/ doesn't run", service("tempo-mcp", RUNNER, ["create"])],
+  ["xero-mcp-ro without READ_ONLY", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, RO_ENV.slice(1))],
+  ["xero-mcp-ro with READ_ONLY=0", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, [{ name: "READ_ONLY", value: "0" }, ...RO_ENV.slice(1)])],
+  ["xero-mcp-ro with READ_ONLY set twice", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, [...RO_ENV, { name: "READ_ONLY", value: "" }])],
+  ["xero-mcp-ro with READ_ONLY from a secret", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, [{ name: "READ_ONLY", value: "1", value_source: [{ secret_key_ref: [{ secret: "xero-app-id" }] }] }, ...RO_ENV.slice(1)])],
+  ["xero-mcp-ro given the full signing key", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, [...RO_ENV, secretEnv("MCP_JWT_SECRET", "mcp-jwt-secret")])],
+  ["xero-mcp-ro reading mcp-jwt-secret under another name (full path)", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, [...RO_ENV, secretEnv("X", "projects/1074937591843/secrets/mcp-jwt-secret")])],
+  ["xero-mcp-ro reading a secret unknown until apply", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, [...RO_ENV, secretEnv("X", null)])],
+  ["xero-mcp-ro mounting mcp-jwt-secret as a volume", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, RO_ENV, [{ name: "v", secret: [{ secret: "mcp-jwt-secret" }] }])],
+  ["xero-mcp-ro with no containers in the plan", change("google_cloud_run_v2_service", { name: "xero-mcp-ro", template: [{ service_account: RO_RUNNER }] }, ["update"])],
   ["turning off the invoker IAM check", service("xero-mcp", RUNNER, ["update"], { invoker_iam_disabled: true })],
   ["a secret outside the four", change("google_secret_manager_secret", { secret_id: "tempo-mcp-jwt-secret" })],
   ["a ttl on the signing key (a delayed delete)", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret", ttl: "86400s" }, ["update"])],

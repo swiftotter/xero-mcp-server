@@ -39,7 +39,8 @@
 //     never a delete or replace;
 //   - anything other than ALLOWED_TYPES may only be forgotten or left alone: no IAM change;
 //   - Cloud Run: only xero-mcp and xero-mcp-ro, each running as its own runner
-//     (SERVICE_RUNNERS), never with the invoker IAM check turned off;
+//     (SERVICE_RUNNERS), never with the invoker IAM check turned off; xero-mcp-ro always
+//     with READ_ONLY=1 and only its own secrets (never mcp-jwt-secret);
 //   - secrets: only the four named ones, and never with an expiry (expire_time, ttl), a
 //     rotation schedule or notification topics. An expiry is a delayed delete: GCP removes the
 //     secret and every version at that time, which would take a signing key with it.
@@ -60,6 +61,45 @@ const ALLOWED_ACTIONS = new Set(["no-op", "read", "create", "update", "forget"])
 const basename = (v) => String(v ?? "").split("/").pop();
 
 /** Problems with one resource change, as strings. */
+const list = (v) => (Array.isArray(v) ? v : v ? [v] : []);
+// The secrets xero-mcp-ro may mount: never the full service's signing key, mcp-jwt-secret.
+const RO_SECRETS = new Set(["xero-app-id", "xero-app-secret", "xero-ro-mcp-jwt-secret"]);
+
+/**
+ * xero-mcp-ro must stay read-only: every container sets READ_ONLY to exactly "1", and every
+ * secret it mounts (env or volume) is one of RO_SECRETS, named in the plan. A secret name only
+ * known at apply time fails closed. The runner's IAM is the other half: it can't read
+ * mcp-jwt-secret either.
+ */
+function readOnlyServiceProblems(where, tpl) {
+  const problems = [];
+  const containers = list(tpl?.containers);
+  if (containers.length === 0) problems.push(`${where}: xero-mcp-ro has no containers in the plan, so READ_ONLY=1 can't be checked`);
+  for (const c of containers) {
+    const env = list(c.env);
+    const readOnly = env.filter((e) => e.name === "READ_ONLY");
+    if (readOnly.length !== 1 || readOnly[0].value !== "1" || list(readOnly[0].value_source).length) {
+      problems.push(`${where}: xero-mcp-ro must set READ_ONLY to exactly "1", once, in every container`);
+    }
+    if (env.some((e) => e.name === "MCP_JWT_SECRET")) problems.push(`${where}: xero-mcp-ro must not be given MCP_JWT_SECRET`);
+    for (const e of env) {
+      for (const vs of list(e.value_source)) {
+        for (const ref of list(vs.secret_key_ref)) {
+          const secret = typeof ref.secret === "string" ? basename(ref.secret) : "";
+          if (!RO_SECRETS.has(secret)) problems.push(`${where}: xero-mcp-ro env ${e.name} reads secret ${secret || "(unknown until apply)"}, not one of its own`);
+        }
+      }
+    }
+  }
+  for (const v of list(tpl?.volumes)) {
+    for (const sv of list(v.secret)) {
+      const secret = typeof sv.secret === "string" ? basename(sv.secret) : "";
+      if (!RO_SECRETS.has(secret)) problems.push(`${where}: xero-mcp-ro mounts secret ${secret || "(unknown until apply)"}, not one of its own`);
+    }
+  }
+  return problems;
+}
+
 export function checkChange(rc) {
   const actions = rc.change?.actions ?? [];
   const where = rc.address;
@@ -84,6 +124,7 @@ export function checkChange(rc) {
       problems.push(`${where}: ${name} runs as ${sa || "(default compute account)"}, not its own runner`);
     }
     if (after.invoker_iam_disabled === true) problems.push(`${where}: turns off the invoker IAM check`);
+    if (name === "xero-mcp-ro") problems.push(...readOnlyServiceProblems(where, tpl));
   }
 
   if (rc.type === "google_secret_manager_secret") {
