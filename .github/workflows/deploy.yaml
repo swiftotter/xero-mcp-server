@@ -167,6 +167,12 @@ jobs:
         with:
           node-version: 20
 
+      # Before any credential exists in this job: `tofu plan` runs infra/ with the deployer's
+      # credentials, so infra/ may use the google provider only, and no data source, module or
+      # file-reading function that could print them (.github/scripts/check-tofu-plan.mjs).
+      - name: Source guard
+        run: node .github/scripts/check-tofu-plan.mjs --source infra
+
       - name: Authenticate to GCP (keyless)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:

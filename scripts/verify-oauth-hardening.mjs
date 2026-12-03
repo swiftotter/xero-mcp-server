@@ -70,7 +70,7 @@ const { deriveConsentKey, readConsentCookie } = await distImport("consent.js");
 
 const c = checklist();
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SECRET = "harness-jwt-secret-0123456789";
+const SECRET = "harness-jwt-secret-0123456789"; // gitleaks:allow (test fixture, not a credential)
 
 function sign(payload, opts = {}) {
   return jwt.sign(payload, SECRET, {

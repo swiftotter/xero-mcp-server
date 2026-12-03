@@ -274,7 +274,7 @@ function boot(env, port) {
 {
   const port = 18500 + Math.floor(Math.random() * 400);
   const base = `http://127.0.0.1:${port}`;
-  const signingKey = "verify-ro-signing-key-0123456789";
+  const signingKey = "verify-ro-signing-key-0123456789"; // gitleaks:allow (test fixture, not a credential)
   const s = boot(
     {
       READ_ONLY: "1",
@@ -330,7 +330,7 @@ function boot(env, port) {
 
 {
   const cases = [
-    ["10. read-only refuses to start holding MCP_JWT_SECRET", { READ_ONLY: "1", MCP_RO_JWT_SECRET: "verify-ro-signing-key-0123456789", MCP_JWT_SECRET: "full-key-0123456789abcdef" }],
+    ["10. read-only refuses to start holding MCP_JWT_SECRET", { READ_ONLY: "1", MCP_RO_JWT_SECRET: "verify-ro-signing-key-0123456789", MCP_JWT_SECRET: "full-key-0123456789abcdef" }], // gitleaks:allow (test fixtures, not credentials)
     ["10. READ_ONLY=true refuses to start", { READ_ONLY: "true", MCP_JWT_SECRET: "full-key-0123456789abcdef" }],
     ["10. the revocation check can't be switched off on Cloud Run", { MCP_JWT_SECRET: "full-key-0123456789abcdef", MCP_REVOCATION_CHECK: "disabled-for-local-testing", K_SERVICE: "xero-mcp" }],
     ["10. read-only needs its own signing key", { READ_ONLY: "1" }],

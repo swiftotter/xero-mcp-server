@@ -149,6 +149,7 @@ done
 #      grants no access to it or any other.
 #    - secret metadata admin (deployer, conditioned on xero's four named secrets): read and
 #      update their settings and IAM. Never a value.
+#    - secret metadata viewer (plan account, same condition): read their settings and IAM.
 role() { # id, title, description, permissions
   run gcloud iam roles create "$1" --project="$PROJECT" --title="$2" --description="$3" --permissions="$4" --stage=GA
   run gcloud iam roles update "$1" --project="$PROJECT" --permissions="$4" --stage=GA --quiet
@@ -159,6 +160,9 @@ role xeroMcpSecretCreator "Xero MCP secret creator" \
 role xeroMcpSecretMetadataAdmin "Xero MCP secret metadata admin" \
   "Read and update xero-mcp secrets' settings and IAM. No access to values." \
   secretmanager.secrets.get,secretmanager.secrets.update,secretmanager.secrets.getIamPolicy,secretmanager.secrets.setIamPolicy,secretmanager.versions.list,secretmanager.versions.get,secretmanager.locations.get,secretmanager.locations.list
+role xeroMcpSecretMetadataViewer "Xero MCP secret metadata viewer" \
+  "Read xero-mcp secrets' settings and IAM. No access to values." \
+  secretmanager.secrets.get,secretmanager.secrets.getIamPolicy
 
 # 6. The read-only service's signing key: generated once and piped into Secret Manager, never
 #    printed, never on a command line or in a file. Then the service shell infra/ adopts: a
@@ -217,11 +221,30 @@ EOF
 run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${DEPLOYER_SA}" \
   --role=roles/resourcemanager.projectIamAdmin --condition-from-file="$cond"
 
-# 8. The plan account reads the project (configuration and IAM, not secret values) and this
-#    service's state.
-for role in roles/viewer roles/iam.securityReviewer; do
-  run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PLAN_SA}" --role="$role" --condition=None
+# 8. The plan account reads exactly what a plan of infra/ refreshes, and nothing else in this
+#    shared project: any branch of this repo can sign in as it, so it gets no project-wide
+#    Viewer (that would show every other MCP's Cloud Run settings and logs).
+#    - the two services and their IAM;
+#    - the two runner accounts;
+#    - the four named secrets' settings and IAM (never a value);
+#    - the project's IAM policy (Security Reviewer: policies only, for the runners' grants);
+#    - this service's tofu state.
+for svc in "$SVC" "$RO_SVC"; do
+  run gcloud run services add-iam-policy-binding "$svc" --project="$PROJECT" --region="$REGION" \
+    --member="serviceAccount:${PLAN_SA}" --role=roles/run.viewer
 done
+for sa in "$RUNNER_SA" "$RO_RUNNER_SA"; do
+  run gcloud iam service-accounts add-iam-policy-binding "$sa" --project="$PROJECT" \
+    --role=roles/iam.serviceAccountViewer --member="serviceAccount:${PLAN_SA}"
+done
+cat >"$cond" <<EOF
+title: xero-mcp-named-secrets
+description: Only xero-mcp's own four named secrets
+expression: ${NAMED_SECRETS}
+EOF
+run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PLAN_SA}" \
+  --role="projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer" --condition-from-file="$cond"
+run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PLAN_SA}" --role=roles/iam.securityReviewer --condition=None
 run gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="serviceAccount:${PLAN_SA}" --role=roles/storage.objectViewer
 
 # 9. --finish: the deployer's access from before infra/, and its JSON keys. Project-wide Run
