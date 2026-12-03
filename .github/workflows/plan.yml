@@ -47,6 +47,8 @@ jobs:
 
   plan:
     # Fork and Dependabot pull requests get no sign-in token. A skipped job counts as passing.
+    # For a Dependabot provider bump, a person pushes a commit to its branch so this runs as
+    # them (see .github/dependabot.yml).
     if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
     runs-on: ubuntu-latest
     timeout-minutes: 10

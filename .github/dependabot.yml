@@ -62,8 +62,15 @@ updates:
         applies-to: version-updates
         patterns: ["*"]
 
-  # OpenTofu providers in infra/ (the lock file). A provider bump changes what
-  # `tofu plan` shows on the pull request; read the plan before approving.
+  # OpenTofu providers in infra/ (the lock file). A provider bump can change what
+  # `tofu apply` does on merge, but Dependabot's pull requests get NO plan: the
+  # Plan job can't sign in to GCP when Dependabot triggered the run, and a re-run
+  # keeps Dependabot as the actor. Before approving one, a person pushes a commit
+  # to its branch (`git commit --allow-empty -m "Plan" && git push`), so the Plan
+  # job runs as them, and reads that plan. /infra/ is security-owned (CODEOWNERS),
+  # so it can't merge without that review. The vulnerability manager never merges
+  # these: it only merges PRs that change nothing but package.json and
+  # package-lock.json.
   - package-ecosystem: "terraform"
     directory: "/infra"
     schedule:
