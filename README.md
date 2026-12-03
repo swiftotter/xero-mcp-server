@@ -29,8 +29,8 @@ A second Cloud Run service, `xero-mcp-ro`, runs the same image with `READ_ONLY=1
 
   **To admit a user** (ops-agents@swiftotter.com first):
   1. They Connect, and the sign-in is refused.
-  2. The refusal page and the `[oauth] read-only sign-in refused` log line show their Xero user id and the email Xero reported.
-  3. Check that the email is who you expect, then add the id to `ro_allowed_xero_user_ids` by pull request.
+  2. The refusal page in their browser shows their Xero user id and the email Xero reported. They send you that page, or a screenshot of it.
+  3. Check that the email is who you expect, then add the id to `ro_allowed_xero_user_ids` by pull request. The `[oauth] read-only sign-in refused` log line carries the same id and a sha256 of the email, never the email itself, so you can confirm the id from the logs: compare `email_sha256` with `printf %s 'their@email' | tr A-Z a-z | shasum -a 256`.
   4. After the merge deploys, they Connect again.
 - **Its tokens and the full service's tokens can't be swapped.** It signs with its own key (`xero-ro-mcp-jwt-secret`, which its runner can read and the full service's can't), puts `mode: "ro"` in every token, and stores refresh tokens as `xero-ro-refresh-token-<xero_userid>`. Each service refuses the other's tokens even if the keys matched.
 
@@ -38,7 +38,7 @@ Add it in Claude the same way as the full service, with the `-ro` URL.
 
 #### Consent page
 
-The first time a client connects, both services show a page naming the client, its exact redirect URI and the Xero scopes it will get, with Approve and Deny buttons. Approving remembers that client and redirect URI for 30 days in a signed `__Host-` cookie, so reconnecting skips the page. The form is CSRF-protected and the page can't be framed. This follows the MCP security guidance on [confused-deputy attacks](https://modelcontextprotocol.io/specification/2025-11-25/basic/security_best_practices#confused-deputy-problem): a client can't use our Xero app's earlier approval to get a token silently.
+Every time a client connects, both services show a page naming the client, its exact redirect URI and the Xero scopes it will get, with Approve and Deny buttons. The page is shown on every sign-in; no approval is remembered, so a crafted sign-in link can never skip it. Claude's vault refreshes tokens without coming back to this page, so the cost is one click per interactive sign-in. The form is CSRF-protected and the page can't be framed. This follows the MCP security guidance on [confused-deputy attacks](https://modelcontextprotocol.io/specification/2025-11-25/basic/security_best_practices#confused-deputy-problem): a client can't use our Xero app's earlier approval to get a token silently.
 
 Redirect URIs allowed: Claude's own callbacks, loopback (for local clients), and any listed in `EXTRA_ALLOWED_REDIRECTS` (comma-separated `https://` URLs, matched exactly).
 

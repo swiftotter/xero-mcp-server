@@ -16,8 +16,9 @@
 //      has none) and a grant whose scopes can't be read, with 403 and nothing
 //      stored or issued.
 //   5. The allowlist fails closed: a Xero user not listed is refused (403,
-//      nothing stored), and the refusal page (text/plain, nosniff) and log line
-//      show the refused xero_userid and email so an operator can pin the id;
+//      nothing stored); the refusal page (text/plain, nosniff) shows the
+//      refused xero_userid and email so an operator can pin the id, and the log
+//      line carries the id and a sha256 of the email, never the email;
 //      a listed user id gets in; a listed email (case-insensitive) gets in only
 //      when Xero reports email_verified as the boolean true (missing, false or
 //      "true" are refused); an empty allowlist refuses everyone.
@@ -41,7 +42,7 @@
 //      with READ_ONLY=true, or with the revocation check switched off on Cloud Run.
 
 import { spawn } from "node:child_process";
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -162,13 +163,30 @@ async function attempt({ tokenResponse, userinfo, allowlist }) {
   const subset = await attempt({ tokenResponse: { scope: "openid email offline_access accounting.contacts.read" } });
   c.assert(subset.callback.status === 302 && subset.tokens?.access_token, "4. a grant that is a subset of the read-only scopes is accepted", `${subset.callback.status}`);
 
-  const notListed = await attempt({
-    tokenResponse: { scope: RO_SCOPE_STRING },
-    userinfo: { xero_userid: "someone-else", email: "someone@example.com" },
-  });
+  const logged = [];
+  const realError = console.error;
+  console.error = (...args) => { logged.push(args); };
+  let notListed;
+  try {
+    notListed = await attempt({
+      tokenResponse: { scope: RO_SCOPE_STRING },
+      userinfo: { xero_userid: "someone-else", email: " Someone@Example.com" },
+    });
+  } finally {
+    console.error = realError;
+  }
+  const refusalLog = logged.find((a) => String(a[0]).includes("read-only sign-in refused"));
+  const allLogs = JSON.stringify(logged);
+  c.assert(
+    refusalLog?.[1]?.xero_userid === "someone-else" &&
+      refusalLog?.[1]?.email_sha256 === createHash("sha256").update("someone@example.com").digest("hex"),
+    "5. the refusal log line carries the xero_userid and the sha256 of the (trimmed, lower-cased) email",
+    JSON.stringify(refusalLog),
+  );
+  c.assert(!/someone@example\.com/i.test(allLogs), "5. ...and no log line carries the email itself", allLogs);
   c.assert(notListed.callback.status === 403 && /not allowed/.test(notListed.text), "5. a Xero user not on the allowlist is refused", `${notListed.callback.status} ${notListed.text}`);
   c.assert(
-    /Xero user id: someone-else/.test(notListed.text) && /Email: someone@example\.com \(not verified by Xero\)/.test(notListed.text),
+    /Xero user id: someone-else/.test(notListed.text) && /Email: Someone@Example\.com \(not verified by Xero\)/.test(notListed.text),
     "5. the refusal page shows the refused xero_userid and email, so an operator can pin the id",
     notListed.text,
   );

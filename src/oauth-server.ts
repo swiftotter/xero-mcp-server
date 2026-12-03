@@ -39,12 +39,10 @@ import {
 } from "@modelcontextprotocol/sdk/shared/auth.js";
 import {
   CSRF_COOKIE,
+  RETIRED_CONSENT_COOKIE,
   STATE_COOKIE,
   clearCookie,
-  deriveConsentKey,
-  hasConsent,
   readCookies,
-  rememberConsent,
   renderConsentPage,
   safeEqual,
   setConsentPageHeaders,
@@ -114,7 +112,7 @@ function emailHash(email: string): string {
   return createHash("sha256").update(email.trim().toLowerCase()).digest("hex");
 }
 
-/** An email from Xero, safe to put in a text/plain page and a log line: one line, bounded. */
+/** An email from Xero, safe to put in a text/plain page: one line, bounded. */
 function displayableEmail(email: unknown): string {
   if (typeof email !== "string" || !email.trim()) return "(none reported)";
   // eslint-disable-next-line no-control-regex
@@ -343,7 +341,6 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
   private readonly pendingConsent = new Map<string, PendingConsent>();
   private readonly issuedCodes = new Map<string, IssuedCode>();
   private readonly redirects: RedirectPolicy;
-  private readonly consentKey: Buffer;
   private readonly revocation: RevocationChecker | null;
   private readonly allowedUserIds: ReadonlySet<string>;
   private readonly allowedEmails: ReadonlySet<string>;
@@ -357,7 +354,6 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
       config.refreshTokenSecretPrefix ?? refreshTokenSecretPrefix(this.mode, {});
     this.redirects = new RedirectPolicy(config.extraAllowedRedirects ?? []);
     this.clientsStore = new InMemoryClientsStore(this.redirects);
-    this.consentKey = deriveConsentKey(config.jwtSecret);
     this.revocation =
       config.revocation === undefined
         ? new RevocationChecker({
@@ -405,14 +401,8 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
       return;
     }
 
-    // A client this browser already approved, for this exact redirect_uri,
-    // goes straight to Xero. Anything else gets our consent page first.
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (hasConsent(this.consentKey, res.req, client.client_id, params.redirectUri, nowSec)) {
-      this.redirectToXero(client.client_id, params, res);
-      return;
-    }
-
+    // Every /authorize gets our consent page first; no earlier approval skips it
+    // (see src/consent.ts).
     const consentId = randomTokenString();
     const csrfToken = randomTokenString();
     this.pendingConsent.set(consentId, {
@@ -478,14 +468,7 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
     }
 
     if (decision === "approve") {
-      rememberConsent(
-        this.consentKey,
-        req,
-        res,
-        pending.clientId,
-        pending.params.redirectUri,
-        Math.floor(Date.now() / 1000),
-      );
+      clearCookie(res, RETIRED_CONSENT_COOKIE);
       this.redirectToXero(pending.clientId, pending.params, res);
       return;
     }
@@ -817,16 +800,17 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
     }
 
     if (this.mode === "ro" && !this.isAllowedReadOnlyUser(sub, userinfo)) {
-      // Fails closed, and says exactly who was refused, on the page and in the log: that is
-      // how a new user is admitted. Their first Connect is refused, and an operator pins the
-      // xero_userid shown here in READ_ONLY_ALLOWED_XERO_USER_IDS by pull request. The email
-      // is printed as Xero reported it, so the operator can tell who the id belongs to; it is
-      // never trusted unless Xero says it is verified.
+      // Fails closed, and says exactly who was refused: that is how a new user is admitted.
+      // Their first Connect is refused, the page in their own browser shows their xero_userid
+      // and the email Xero reported, and an operator pins that id in
+      // READ_ONLY_ALLOWED_XERO_USER_IDS by pull request. The log line carries the id and a
+      // sha256 of the email, never the email itself: anyone with a Xero login can reach this
+      // line, and logs are read by more people than the page.
       const email = displayableEmail(userinfo.email);
       const verified = userinfo.email_verified === true ? "verified" : "not verified by Xero";
       console.error("[oauth] read-only sign-in refused: not on the allowlist", {
         xero_userid: sub,
-        email,
+        email_sha256: typeof userinfo.email === "string" && userinfo.email.trim() ? emailHash(userinfo.email) : null,
         email_verified: userinfo.email_verified ?? null,
       });
       throw new SignInRefusedError(

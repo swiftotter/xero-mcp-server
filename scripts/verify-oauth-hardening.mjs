@@ -5,15 +5,13 @@
 //
 // Pass criteria:
 //   Consent (MCP security best practices, "Confused Deputy Problem")
-//   1. The first /authorize from a client shows our consent page, not a redirect
-//      to Xero. The page names the client (name and client_id), the exact
+//   1. /authorize shows our consent page, not a redirect to Xero. The page names the client (name and client_id), the exact
 //      redirect_uri and the Xero scopes, cannot be framed, and sets a __Host-
 //      CSRF cookie (HttpOnly, Secure, SameSite=Lax).
-//   2. Approving sets a signed __Host- consent cookie and the state cookie, and
-//      redirects to Xero. A repeat /authorize from the same client with that
-//      cookie skips the page.
-//   3. The consent cookie is per client and per redirect_uri, and a tampered or
-//      foreign-key cookie is ignored.
+//   2. Approving sets the state cookie and redirects to Xero. It remembers
+//      nothing: no consent cookie is set, and an earlier version's is cleared.
+//   3. Every /authorize shows the page: a repeat from the same browser and
+//      client, and one carrying an earlier version's consent cookie, both get it.
 //   4. Deny redirects to the client with error=access_denied and its state.
 //   CSRF
 //   5. A POST /consent whose form token doesn't match the CSRF cookie, or with
@@ -45,7 +43,6 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import jwt from "jsonwebtoken";
 
-import { randomBytes } from "node:crypto";
 import {
   HARNESS_JWT_SECRET,
   LOOPBACK_REDIRECT,
@@ -68,7 +65,6 @@ import {
 
 const { parseExtraAllowedRedirects } = await distImport("oauth-server.js");
 const { parseNotBefore } = await distImport("revocation.js");
-const { deriveConsentKey, readConsentCookie } = await distImport("consent.js");
 
 const c = checklist();
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
@@ -155,33 +151,18 @@ async function refresh(base, clientId, refreshToken) {
     c.assert(noCookie.status === 403 && !noCookie.headers.get("location"), "5. CSRF: the right token without the browser's cookie (cross-site POST) gets 403", `${noCookie.status}`);
     c.assert(h.provider["pendingState"].size === 0, "5. failed CSRF checks create no OAuth state");
 
-    // 2. Approve, then skip.
+    // 2. Approve: state cookie, nothing remembered.
     const { xeroUrl, jar } = await signInToXeroRedirect(h.base, clientId, challenge);
     c.assert(xeroUrl.origin === "https://login.xero.com", "2. approving redirects to Xero");
-    const consentRaw = jar["__Host-xero-mcp-consent"]?.raw ?? "";
-    c.assert(/HttpOnly/.test(consentRaw) && /Secure/.test(consentRaw) && /SameSite=Lax/.test(consentRaw) && /Path=\//.test(consentRaw), "2. consent cookie is __Host-, HttpOnly, Secure, SameSite=Lax", consentRaw);
     c.assert(jar["__Host-xero-mcp-state"]?.value === xeroUrl.searchParams.get("state"), "2. state cookie set with the redirect to Xero carries the same state");
-    const consentOnly = { "__Host-xero-mcp-consent": jar["__Host-xero-mcp-consent"] };
-    const repeat = await req(authorizeUrl(h.base, clientId, challenge), { headers: { Cookie: cookieHeader(consentOnly) } });
-    c.assert(repeat.status === 302 && (repeat.headers.get("location") ?? "").startsWith("https://login.xero.com/"), "2. a repeat sign-in from the same client skips the consent page", `${repeat.status}`);
+    const retired = jar["__Host-xero-mcp-consent"];
+    c.assert(!retired || (retired.value === "" && /Max-Age=0/.test(retired.raw)), "2. approving sets no consent cookie (an earlier version's is cleared)", retired?.raw);
 
-    // 3. Per client, per redirect_uri, signed.
-    const other = await register(h.base, LOOPBACK_REDIRECT, "Other Client");
-    const otherAuth = await req(authorizeUrl(h.base, other.body.client_id, challenge), { headers: { Cookie: cookieHeader(consentOnly) } });
-    c.assert(otherAuth.status === 200, "3. another client's sign-in still gets the consent page", `${otherAuth.status}`);
-    const otherPort = "http://127.0.0.1:10/callback";
-    const portClient = await register(h.base, otherPort, "Port Client");
-    const portAuth = await req(authorizeUrl(h.base, portClient.body.client_id, challenge, otherPort), { headers: { Cookie: cookieHeader(consentOnly) } });
-    c.assert(portAuth.status === 200, "3. consent is bound to the redirect_uri as well as the client", `${portAuth.status}`);
-    const value = consentOnly["__Host-xero-mcp-consent"].value;
-    const tampered = value.slice(0, -2) + (value.endsWith("A") ? "BB" : "AA");
-    const tamperedAuth = await req(authorizeUrl(h.base, clientId, challenge), { headers: { Cookie: `__Host-xero-mcp-consent=${encodeURIComponent(tampered)}` } });
-    c.assert(tamperedAuth.status === 200, "3. a tampered consent cookie is ignored", `${tamperedAuth.status}`);
-    const ownKey = deriveConsentKey(HARNESS_JWT_SECRET);
-    const otherKey = deriveConsentKey(randomBytes(32).toString("hex"));
-    const t = Math.floor(Date.now() / 1000);
-    c.assert(readConsentCookie(ownKey, value, t).length === 1 && readConsentCookie(otherKey, value, t).length === 0, "3. a consent cookie only verifies under the issuing service's key");
-    c.assert(readConsentCookie(ownKey, value, t + 31 * 24 * 3600).length === 0, "3. a consent cookie expires after 30 days");
+    // 3. No skip, ever.
+    const repeat = await req(authorizeUrl(h.base, clientId, challenge), { headers: { Cookie: cookieHeader(jar) } });
+    c.assert(repeat.status === 200 && !repeat.headers.get("location"), "3. a repeat sign-in from the same browser and client gets the consent page again", `${repeat.status}`);
+    const legacy = await req(authorizeUrl(h.base, clientId, challenge), { headers: { Cookie: `__Host-xero-mcp-consent=${encodeURIComponent("v1.e30.c2ln")}` } });
+    c.assert(legacy.status === 200 && !legacy.headers.get("location"), "3. an earlier version's consent cookie skips nothing", `${legacy.status}`);
 
     // 4. Deny.
     const denyPage = await req(authorizeUrl(h.base, clientId, challenge, LOOPBACK_REDIRECT, "deny-state"));
@@ -195,7 +176,7 @@ async function refresh(base, clientId, refreshToken) {
     c.assert(deny.status === 302 && `${denyTo.origin}${denyTo.pathname}` === LOOPBACK_REDIRECT && denyTo.searchParams.get("error") === "access_denied" && denyTo.searchParams.get("state") === "deny-state", "4. deny returns access_denied and the client's state to the client", deny.headers.get("location"));
 
     // 6. State cookie at /callback.
-    const { state } = await signInToXeroRedirect(h.base, clientId, challenge, { ...consentOnly });
+    const { state } = await signInToXeroRedirect(h.base, clientId, challenge);
     const writesBefore = h.sm.writes.length;
     const noState = await req(`${h.base}/callback?state=${encodeURIComponent(state)}&code=x`);
     c.assert(noState.status === 400 && h.sm.writes.length === writesBefore && h.xero.calls.length === 0, "6. /callback without the browser's state cookie is refused before Xero is called or anything stored", `${noState.status}`);
