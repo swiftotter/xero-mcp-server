@@ -62,4 +62,4 @@ gcloud run services describe xero-mcp --project=internal-mcps-496022 --region=us
 curl -s https://xero-mcp-1074937591843.us-central1.run.app/status   # -> {"status":"ok"}
 ```
 
-**Roll back or redeploy an existing image:** run the Deploy workflow by hand (Actions → Deploy → Run workflow on `main`) with `image_tag` set to a tag already in Artifact Registry. It skips the build and goes through the same plan, guard, apply and smoke. There is no manual `gcloud` deploy path any more: it would be reverted by the next apply.
+**Roll back or redeploy an existing image:** run the Deploy workflow by hand (Actions → Deploy → Run workflow on `main`) with `image_tag` set to a tag already in Artifact Registry. It skips the build and goes through the same plan, guard, apply and smoke. Only `xero-mcp` moves: `xero-mcp-ro` stays on the image it runs, since an older tag may predate read-only mode (it moves too only if it has no image of its own yet). There is no manual `gcloud` deploy path any more: it would be reverted by the next apply.

@@ -240,15 +240,30 @@ jobs:
 
       # Plan, refuse anything the plan guard refuses, then apply exactly that plan. The image is
       # deployed by digest: exactly what the build job pushed.
+      # A manual run with image_tag (a rollback of xero-mcp) leaves xero-mcp-ro on the image it
+      # runs now: an older tag may predate read-only mode, and xero-mcp-ro would not start on it.
+      # With no image of its own yet, xero-mcp-ro takes the given image, with a warning.
       - name: Apply infra/ with the new image
         id: update
         working-directory: infra
         env:
           DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+          PREV_RO_IMAGE: ${{ steps.prev.outputs.ro_image }}
         run: |
           set -o pipefail
           IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${IMAGE_NAME}@${DIGEST}"
-          tofu plan -input=false -no-color -out=plan.out -var "image=${IMAGE}"
+          RO_IMAGE="${IMAGE}"
+          if [ -n "${INPUT_TAG}" ]; then
+            if [ -n "${PREV_RO_IMAGE}" ]; then
+              RO_IMAGE="${PREV_RO_IMAGE}"
+              echo "::notice::image_tag given: only ${SERVICE_NAME} moves; ${RO_SERVICE_NAME} stays on ${PREV_RO_IMAGE}."
+            else
+              echo "::warning::image_tag given, but ${RO_SERVICE_NAME} has no image of its own yet; it moves to ${IMAGE} too."
+            fi
+          fi
+          echo "ro_image=${RO_IMAGE}" >> "$GITHUB_OUTPUT"
+          tofu plan -input=false -no-color -out=plan.out -var "image=${IMAGE}" -var "ro_image=${RO_IMAGE}"
           tofu show -json plan.out > plan.json
           node ../.github/scripts/check-tofu-plan.mjs plan.json
           tofu apply -input=false -no-color plan.out
@@ -256,10 +271,18 @@ jobs:
       - name: Verify rollout
         id: verify
         env:
-          EXPECTED_IMAGE: ${{ needs.build-and-push.outputs.image }}
-          EXPECTED_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          NEW_IMAGE: ${{ needs.build-and-push.outputs.image }}
+          NEW_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          RO_IMAGE: ${{ steps.update.outputs.ro_image }}
         run: |
           for SVC in "${SERVICE_NAME}" "${RO_SERVICE_NAME}"; do
+          # xero-mcp always runs the new image; xero-mcp-ro runs what the apply gave it.
+          EXPECTED_IMAGE="${NEW_IMAGE}"
+          EXPECTED_DIGEST="${NEW_DIGEST}"
+          if [ "${SVC}" = "${RO_SERVICE_NAME}" ] && [[ "${RO_IMAGE}" != *"@${NEW_DIGEST}" ]]; then
+            EXPECTED_IMAGE="${RO_IMAGE}"
+            EXPECTED_DIGEST="${RO_IMAGE##*@}"
+          fi
           SERVICE_JSON=$(gcloud run services describe "${SVC}" \
             --project="${GCP_PROJECT}" \
             --region="${GCP_REGION}" \
@@ -386,12 +409,17 @@ jobs:
           ROLLBACK: ${{ steps.rollback.outcome }}
           PREV_IMAGE: ${{ steps.prev.outputs.image }}
           PREV_RO_IMAGE: ${{ steps.prev.outputs.ro_image }}
+          RO_IMAGE: ${{ steps.update.outputs.ro_image }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
         run: |
           {
             echo "## Rollout"
             echo ""
             echo "- **Services:** \`${SERVICE_NAME}\`, \`${RO_SERVICE_NAME}\`"
             echo "- **Image:** \`${IMAGE}\`"
+            if [ -n "${RO_IMAGE}" ] && [[ "${RO_IMAGE}" != *"@${DIGEST}" ]]; then
+              echo "- **${RO_SERVICE_NAME} kept on:** \`${RO_IMAGE}\` (manual run with image_tag)"
+            fi
             echo "- **Smoke test:** ${SMOKE}"
             if [ "${ROLLBACK}" != "skipped" ]; then
               echo "- **Rolled back (${ROLLBACK}):** \`${SERVICE_NAME}\` to \`${PREV_IMAGE}\`, \`${RO_SERVICE_NAME}\` to \`${PREV_RO_IMAGE:-the new image (no earlier image of its own)}\`"

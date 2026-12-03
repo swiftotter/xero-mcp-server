@@ -37,7 +37,7 @@ Everything below is declared in [`infra/`](../infra/) (OpenTofu) and applied by 
 2. Merge into `main`.
 3. Deploy builds and pushes the image, plans `infra/` with its digest, runs the plan guard, applies, verifies both services serve the new digest at 100%, and smoke-tests both. If a smoke fails, it rolls each service back to the image it last ran.
 
-To redeploy or roll back to an image that already exists, run the Deploy workflow by hand on `main` with `image_tag`. There is no manual `gcloud` deploy path.
+To redeploy or roll back to an image that already exists, run the Deploy workflow by hand on `main` with `image_tag`. That moves `xero-mcp` only; `xero-mcp-ro` stays on the image it runs. There is no manual `gcloud` deploy path.
 
 ## Verifying a deploy worked
 
