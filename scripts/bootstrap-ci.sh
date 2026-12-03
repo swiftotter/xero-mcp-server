@@ -290,6 +290,13 @@ remove gcloud projects remove-iam-policy-binding "$PROJECT" --member="serviceAcc
   --role=roles/secretmanager.admin --condition-from-file="$cond"
 remove gcloud projects remove-iam-policy-binding "$PROJECT" --member="serviceAccount:${RUNNER_SA}" \
   --role=roles/secretmanager.admin --condition=None
+#       - xero-mcp-runner's grants on refresh-token-jesse, the single-user refresh token from
+#         before per-user sign-in. Per-user mode reads only xero-refresh-token-<id> (see
+#         src/child-pool.ts). The secret itself is left alone.
+for role in roles/secretmanager.secretAccessor roles/secretmanager.secretVersionAdder roles/secretmanager.secretVersionManager; do
+  remove gcloud secrets remove-iam-policy-binding refresh-token-jesse --project="$PROJECT" \
+    --member="serviceAccount:${RUNNER_SA}" --role="$role"
+done
 #    d. Anyone may invoke both services: each is an OAuth server, and /mcp checks its own
 #       tokens.
 for svc in "$SVC" "$RO_SVC"; do
@@ -328,43 +335,87 @@ run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$
 run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PLAN_SA}" \
   --role="projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer" --condition-from-file="$cond"
 
-# 8b. Any branch of this repo can sign in as the plan account and run its own code there, so the
-#     plan account's grants are the only boundary. Check every binding it holds anywhere in the
-#     project (services, buckets, secrets, the project), not just project roles, against the
-#     four above, and stop on anything else. Read-only (Cloud Asset Inventory). The index can lag
-#     a few minutes behind a new grant, which can only hide an expected one, never add one.
-PLAN_SA_ALLOWED="^//run\.googleapis\.com/projects/(${PROJECT}|${PROJECT_NUMBER})/locations/${REGION}/services/(${SVC}|${RO_SVC}) roles/run\.viewer$
-^//storage\.googleapis\.com/${STATE_BUCKET} roles/storage\.objectViewer$
-^//cloudresourcemanager\.googleapis\.com/projects/(${PROJECT}|${PROJECT_NUMBER}) projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer$"
-if $EXECUTE; then
-  if ! bindings=$(gcloud asset search-all-iam-policies --scope="projects/${PROJECT}" \
-      --query="policy:\"serviceAccount:${PLAN_SA}\"" --format=json |
-      jq -r --arg m "serviceAccount:${PLAN_SA}" \
-        '.[] | .resource as $r | (.policy.bindings // [])[] | select((.members // []) | index($m)) | "\($r) \(.role)"'); then
-    echo "Could not list ${PLAN_SA}'s grants with Cloud Asset Inventory; not trusting it. Check your access (cloudasset.assets.searchAllIamPolicies) and re-run." >&2
+# 8b. Audit: every grant each xero account holds anywhere in the project, against what this
+#     script gives it, and stop on anything else (remove it by hand after checking why it is
+#     there, then re-run). Read-only.
+#     - Project-level grants, with their conditions, come from the project's IAM policy, which
+#       is current the moment this script changes it.
+#     - Grants on single resources (services, secrets, buckets, accounts, the registry) come
+#       from Cloud Asset Inventory. Its index can lag a few minutes behind a new grant, which
+#       can only hide an expected one, never add one.
+#     The plan account matters most: any branch of this repo can sign in as it and run its own
+#     code there, so its grants are the only boundary for the Plan job. The deployer is
+#     audited only with --finish, since until then it knowingly keeps its old roles.
+# shellcheck disable=SC2016 # the $ is a literal character to escape
+re_escape() { sed 's/[][\.*^$()+?{}|/]/\\&/g' <<<"$1"; }
+# Lines of "<role>|<condition expression or ->" for one account's project-level grants.
+project_grants() {
+  gcloud projects get-iam-policy "$PROJECT" --format=json |
+    jq -r --arg m "serviceAccount:$1" \
+      '.bindings[] | select(.members | index($m)) | "\(.role)|\(.condition.expression // "-")"'
+}
+# Lines of "<resource> <role>" for one account's grants on anything but the project itself.
+resource_grants() {
+  gcloud asset search-all-iam-policies --scope="projects/${PROJECT}" \
+    --query="policy:\"serviceAccount:$1\"" --format=json |
+    jq -r --arg m "serviceAccount:$1" \
+      '.[] | select(.resource | startswith("//cloudresourcemanager.googleapis.com/") | not) | .resource as $r
+       | (.policy.bindings // [])[] | select((.members // []) | index($m)) | "\($r) \(.role)"'
+}
+audit_grants() { # account, expected project lines (exact), expected resource lines (regexes)
+  local got extra
+  if ! got=$(project_grants "$1"); then
+    echo "Could not read ${PROJECT}'s IAM policy to audit $1; stopping." >&2
     exit 1
   fi
-  extra=$(grep -Ev "$PLAN_SA_ALLOWED" <<<"$bindings" | grep -v '^$' || true)
+  extra=$(grep -Fxv -f <(printf '%s\n' "$2") <<<"$got" | grep -v '^$' || true)
+  if ! got=$(resource_grants "$1"); then
+    echo "Could not list $1's grants with Cloud Asset Inventory (cloudasset.assets.searchAllIamPolicies); stopping." >&2
+    exit 1
+  fi
+  extra+=$'\n'$(grep -Ev -f <(printf '%s\n' "$3") <<<"$got" | grep -v '^$' || true)
+  extra=$(grep -v '^$' <<<"$extra" || true)
   if [ -n "$extra" ]; then
-    echo "${PLAN_SA} holds grants it must not (resource, role):" >&2
+    echo "$1 holds grants this script doesn't give it:" >&2
     echo "$extra" >&2
-    echo "Remove them by hand after checking why they are there, then re-run." >&2
+    echo "Remove them by hand after checking why they are there, then re-run. (Cloud Asset's index can" >&2
+    echo "lag a few minutes: if a grant listed here was removed earlier in this run, wait and re-run.)" >&2
     exit 1
   fi
-  echo "+ ${PLAN_SA} holds only its four expected grants"
+  echo "+ $1 holds only what this script gives it"
+}
+P_RE="(${PROJECT}|${PROJECT_NUMBER})"
+SECRET_RE="^//secretmanager\.googleapis\.com/projects/${P_RE}/secrets"
+RUN_RE="^//run\.googleapis\.com/projects/${P_RE}/locations/${REGION}/services/(${SVC}|${RO_SVC})"
+if $EXECUTE; then
+  audit_grants "$PLAN_SA" \
+    "projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer|${NAMED_SECRETS}" \
+    "${RUN_RE} roles/run\.viewer$
+^//storage\.googleapis\.com/$(re_escape "$STATE_BUCKET") roles/storage\.objectViewer$"
+  audit_grants "$RUNNER_SA" \
+    "roles/secretmanager.admin|resource.name.startsWith(\"${SECRETS}/xero-refresh-token-\")
+roles/secretmanager.secretAccessor|resource.name.startsWith(\"${SECRETS}/mcp-revoke-xero-\") && !resource.name.startsWith(\"${SECRETS}/mcp-revoke-xero-ro-\")
+projects/${PROJECT}/roles/xeroMcpSecretCreator|-" \
+    "${SECRET_RE}/(xero-app-id|xero-app-secret|mcp-jwt-secret) roles/secretmanager\.secretAccessor$"
+  audit_grants "$RO_RUNNER_SA" \
+    "roles/secretmanager.admin|resource.name.startsWith(\"${SECRETS}/xero-ro-refresh-token-\")
+roles/secretmanager.secretAccessor|resource.name.startsWith(\"${SECRETS}/mcp-revoke-xero-ro-\")
+projects/${PROJECT}/roles/xeroMcpSecretCreator|-" \
+    "${SECRET_RE}/(xero-app-id|xero-app-secret|$(re_escape "$RO_JWT_SECRET")) roles/secretmanager\.secretAccessor$"
 else
-  echo "+ gcloud asset search-all-iam-policies --scope=projects/${PROJECT} --query='policy:\"serviceAccount:${PLAN_SA}\"'   # stop on any grant but the four above"
+  echo "+ (audit: each xero account's project grants, and its grants on single resources via gcloud asset search-all-iam-policies; stop on any this script doesn't give)"
 fi
 
 # 9. --finish: the deployer's access from before infra/, and its JSON keys. Project-wide Run
 #    Admin (which includes changing who may invoke any service), Artifact Registry Writer,
-#    Cloud Build Editor and Service Account User let a xero deploy change any MCP in the
+#    Cloud Build Editor and Service Account User (plus Logging Viewer and Service Usage Consumer,
+#    which it no longer needs) let a xero deploy change any MCP in the
 #    project or act as any account; the keys let anyone holding them do that from anywhere.
 #    The old deploy workflow needed them; the new one doesn't. Until this runs, the deployer
 #    can still change IAM through them, so run it as soon as the first deploy through infra/ is
 #    green.
 if $FINISH; then
-  for r in roles/run.admin roles/artifactregistry.writer roles/cloudbuild.builds.editor roles/iam.serviceAccountUser roles/logging.viewer; do
+  for r in roles/run.admin roles/artifactregistry.writer roles/cloudbuild.builds.editor roles/iam.serviceAccountUser roles/logging.viewer roles/serviceusage.serviceUsageConsumer; do
     remove gcloud projects remove-iam-policy-binding "$PROJECT" --member="serviceAccount:${DEPLOYER_SA}" --role="$r" --condition=None
   done
   if $EXECUTE; then
@@ -384,6 +435,20 @@ if $FINISH; then
   fi
   # Only "not found" counts as already gone; any other error (auth, permissions) stops.
   remove gh secret delete GCP_SA_KEY --repo "$REPO"
+  # Now the deployer should hold only what step 8 gives it. Cloud Asset may name an account by
+  # its numeric id, so allow the two runners' ids too.
+  if $EXECUTE; then
+    RUNNER_UID=$(gcloud iam service-accounts describe "$RUNNER_SA" --project="$PROJECT" --format='value(uniqueId)')
+    RO_RUNNER_UID=$(gcloud iam service-accounts describe "$RO_RUNNER_SA" --project="$PROJECT" --format='value(uniqueId)')
+    [ -n "$RUNNER_UID" ] && [ -n "$RO_RUNNER_UID" ] || { echo "Could not read the runners' ids; stopping." >&2; exit 1; }
+    audit_grants "$DEPLOYER_SA" \
+      "roles/run.viewer|-
+projects/${PROJECT}/roles/xeroMcpSecretMetadataEditor|${NAMED_SECRETS}" \
+      "${RUN_RE} projects/${PROJECT}/roles/xeroMcpServiceDeployer$
+^//iam\.googleapis\.com/projects/[^/]+/serviceAccounts/($(re_escape "$RUNNER_SA")|$(re_escape "$RO_RUNNER_SA")|${RUNNER_UID}|${RO_RUNNER_UID}) roles/iam\.serviceAccountUser$
+^//artifactregistry\.googleapis\.com/projects/${P_RE}/locations/${REGION}/repositories/${REGISTRY} roles/artifactregistry\.writer$
+^//storage\.googleapis\.com/$(re_escape "$STATE_BUCKET") roles/storage\.objectAdmin$"
+  fi
 else
   echo "(--finish not given: the deploy account keeps its old access and keys until the first deploy through infra/ succeeds)"
 fi
