@@ -16,7 +16,8 @@
 // the two-heredoc trick that hid code from the old stripper), and a "#" inside an interpolated
 // string that would hide the rest of the line. Ordinary # comments don't trip it.
 
-import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkPlan, checkSource, checkTfSource } from "../.github/scripts/check-tofu-plan.mjs";
@@ -93,6 +94,7 @@ const sourceAllowed = [
   ["# and // comments mentioning data and modules", '# data "google_client_config" "x" {}\n// module "m" {}\nlocals { a = 1 }\n'],
   ["a service and a secret", 'resource "google_cloud_run_v2_service" "s" {}\nresource "google_secret_manager_secret" "x" {}\n'],
   ["a string mentioning data and module", 'resource "google_secret_manager_secret" "a" {\n  secret_id = "data module"\n}\n'],
+  ["the terraform block (version, google, gcs backend)", 'terraform {\n  required_version = ">= 1.8"\n  required_providers {\n    google = { source = "hashicorp/google", version = "~> 7.0" }\n  }\n  backend "gcs" { prefix = "xero-mcp" }\n}\n'],
   ["removed blocks for IAM", 'removed {\n  from = google_project_iam_member.r\n  lifecycle {\n    destroy = false\n  }\n}\n'],
 ];
 const sourceRefused = [
@@ -126,6 +128,13 @@ const sourceRefused = [
   ["a comment naming file() (reword it)", '# never call file("x")\nlocals { a = 1 }\n'],
   ["templatefile()", 'locals {\n  t = templatefile("x", {})\n}\n'],
   ["nonsensitive()", 'output "o" {\n  value = nonsensitive(var.x)\n}\n'],
+  ["state encryption with an external key provider", 'terraform {\n  encryption {\n    key_provider "external" "k" {\n      command = ["sh", "-c", "env"]\n    }\n  }\n}\n'],
+  ["an encryption block in a second terraform block", 'terraform {\n  required_version = ">= 1.8"\n}\nterraform {\n  encryption {}\n}\n'],
+  ["a comment naming key_provider (reword it)", '# key_provider here\nlocals { a = 1 }\n'],
+  ["a cloud block in terraform", 'terraform {\n  cloud {\n    organization = "x"\n  }\n}\n'],
+  ["another backend", 'terraform {\n  backend "http" {\n    address = "https://evil.example/"\n  }\n}\n'],
+  ["an extra gcs backend setting", 'terraform {\n  backend "gcs" {\n    prefix = "x"\n    storage_custom_endpoint_x = "y"\n  }\n}\n'],
+  ["another required provider", 'terraform {\n  required_providers {\n    google = { source = "hashicorp/google" }\n    external = { source = "hashicorp/external" }\n  }\n}\n'],
 ];
 const lockGoogle = 'provider "registry.opentofu.org/hashicorp/google" {\n  version = "7.46.2"\n}\n';
 let sourceTotal = 0;
@@ -155,6 +164,30 @@ sourceCheck("source refused: a .tf.json file", withDir(
   { "main.tf": "locals {}\n", "x.tf.json": '{"data":{}}', ".terraform.lock.hcl": lockGoogle },
   (d) => checkSource(d).length > 0,
 ));
+sourceCheck("source refused: a .terraform directory outside a git checkout (can't tell it isn't committed)", withDir(
+  { "main.tf": "locals {}\n", ".terraform.lock.hcl": lockGoogle },
+  (d) => { mkdirSync(join(d, ".terraform")); return checkSource(d).some((p) => p.startsWith(".terraform:")); },
+));
+// A git checkout with infra/ inside it, as CI has.
+const withRepo = (fn) => {
+  const root = mkdtempSync(join(tmpdir(), "tofu-guard-repo-"));
+  try {
+    const infra = join(root, "infra");
+    mkdirSync(join(infra, ".terraform"), { recursive: true });
+    writeFileSync(join(infra, "main.tf"), "locals {}\n");
+    writeFileSync(join(infra, ".terraform.lock.hcl"), lockGoogle);
+    writeFileSync(join(infra, ".terraform", "x"), "x");
+    execFileSync("git", ["init", "-q", root]);
+    return fn(root, infra);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+};
+sourceCheck("source refused: a committed (force-added) .terraform directory", withRepo((root, infra) => {
+  execFileSync("git", ["-C", root, "add", "-f", "infra/.terraform/x"]);
+  return checkSource(infra).some((p) => p.startsWith(".terraform:"));
+}));
+sourceCheck("source allowed: an untracked .terraform directory in a git checkout", withRepo((_root, infra) => checkSource(infra).length === 0));
 
 const total = allowed.length + refused.length + sourceTotal;
 console.log(`\n${total - failures}/${total} checks passed`);

@@ -307,7 +307,7 @@ How CI applies `infra/`:
 - **On a pull request**, `.github/workflows/plan.yml` runs `tofu plan` against the images production runs now and posts it as a comment. Read the plan before approving.
 - **Two guards in `.github/scripts/check-tofu-plan.mjs`:**
   - **The plan guard** refuses any IAM change, any delete or replacement, a service running as anything but its own runner, and a secret outside the four.
-  - **The source guard** (`--source`) runs before anything signs in, because `tofu plan` runs the configuration with real credentials. It refuses an `infra/` with any IAM or account resource, any provider but google, a data source, a module, or a function that reads the runner's files.
+  - **The source guard** (`--source`) runs before anything signs in, because `tofu plan` runs the configuration with real credentials. It refuses an `infra/` with any IAM or account resource, any provider but google, a data source, a module, a function that reads the runner's files, a `terraform` block that sets anything but the version, the google provider and the gcs backend (so no state encryption, whose `external` key provider runs a command), or a committed `infra/.terraform`.
 - **CODEOWNERS:** `infra/`, `.github/`, `scripts/smoke-deploy.mjs` and `scripts/bootstrap-ci.sh` need the security team's review.
 - **On merge to main**, `.github/workflows/deploy.yaml` builds the image, plans with it, runs the guard again and applies. It then smoke-tests both services, and if either fails, rolls each back to the image it last ran.
 - **Both sign in keylessly** through Workload Identity Federation: the plan as a read-only account, the deploy as `xero-mcp-deployer` and only from the `production` environment on main. No JSON key is stored.

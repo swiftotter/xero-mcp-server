@@ -22,7 +22,11 @@
 //     nonsensitive(): the ways a configuration could print the job's credentials in a plan;
 //   - the google provider block sets only `project` and `region`, and nothing anywhere sets a
 //     custom endpoint, universe_domain, access_token, credentials or impersonation: any of
-//     those could send the job's token to another host or run as another account.
+//     those could send the job's token to another host or run as another account;
+//   - the terraform block sets only required_version, required_providers (google) and a gcs
+//     backend (bucket, prefix), and the words `encryption` and `key_provider` appear nowhere:
+//     state encryption's `external` key provider runs a command on the runner;
+//   - no committed infra/.terraform (tofu init's working directory, with providers and modules).
 // It fails closed rather than parse HCL: no heredocs (`<<`) and no block comments (`/*`, `*/`)
 // anywhere in infra/, because unquoted heredoc text can make a comment stripper drop real code.
 // Forbidden blocks and functions are looked for in the raw source as well as with # and //
@@ -41,7 +45,8 @@
 //     secret and every version at that time, which would take a signing key with it.
 // Node built-ins only; dependency-free so CI runs it without npm ci.
 
-import { readFileSync, readdirSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -110,10 +115,18 @@ const PROVIDER_ATTRIBUTES = new Set(["project", "region"]);
 const TOKEN_REDIRECTS =
   /\b(\w*custom_endpoint|universe_domain|access_token|credentials|impersonate_service_account\w*|request_reason|billing_project|user_project_override)\s*=/g;
 
-/** The bodies of every `provider "google" { ... }` block in the source, by brace counting. */
-function providerBodies(src) {
+// Words refused anywhere in infra/ (code or comment): state encryption runs key providers, and
+// an `external` key provider runs a command on the runner (OpenTofu 1.10 and later).
+const FORBIDDEN_WORDS = /\b(encryption|key_provider)\b/g;
+// What the `terraform {}` block may set, at its top level and inside its nested blocks.
+const TERRAFORM_ATTRIBUTES = new Set(["required_version", "required_providers", "backend"]);
+const REQUIRED_PROVIDERS = new Set(["google"]);
+const BACKEND_ATTRIBUTES = new Set(["bucket", "prefix"]);
+
+/** The bodies of every block whose header matches `header` (ending in `{`), by brace counting. */
+function blockBodies(src, header) {
   const bodies = [];
-  for (const m of src.matchAll(/^\s*provider\s*"?google"?\s*\{/gm)) {
+  for (const m of src.matchAll(header)) {
     let depth = 1;
     let i = m.index + m[0].length;
     const start = i;
@@ -122,10 +135,29 @@ function providerBodies(src) {
       else if (src[i] === "}") depth--;
       i++;
     }
-    bodies.push(src.slice(start, i - 1));
+    bodies.push({ label: m[1], body: src.slice(start, i - 1) });
   }
   return bodies;
 }
+
+/** The attribute and block names at the top level of a block body (depth 0 only). */
+function topLevelKeys(body) {
+  const keys = [];
+  let depth = 0;
+  for (const line of body.split("\n")) {
+    if (depth === 0) {
+      const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*("?[A-Za-z0-9_-]*"?\s*)?(=|\{)/);
+      if (m) keys.push(m[1]);
+    }
+    for (const c of line) {
+      if (c === "{") depth++;
+      else if (c === "}") depth--;
+    }
+  }
+  return keys;
+}
+
+const providerBodies = (src) => blockBodies(src, /^\s*provider\s*"?(google)"?\s*\{/gm).map((b) => b.body);
 const FILE_FUNCTIONS =
   /\b(file|fileexists|fileset|filebase64|filebase64sha256|filebase64sha512|filemd5|filesha1|filesha256|filesha512|templatefile|templatestring|nonsensitive|pathexpand|abspath)\s*\(/;
 
@@ -165,9 +197,31 @@ export function checkTfSource(name, src) {
       }
     }
   }
-  for (const code of [src, stripComments(src)]) {
+  const stripped = stripComments(src);
+  for (const { body } of blockBodies(stripped, /^\s*(terraform)\s*\{/gm)) {
+    for (const key of topLevelKeys(body)) {
+      if (!TERRAFORM_ATTRIBUTES.has(key)) found.add(`${name}: the terraform block may set only required_version, required_providers and backend "gcs", not ${key}`);
+    }
+    for (const rp of blockBodies(body, /^\s*(required_providers)\s*\{/gm)) {
+      for (const key of topLevelKeys(rp.body)) {
+        if (!REQUIRED_PROVIDERS.has(key)) found.add(`${name}: required_providers may name only google, not ${key}`);
+      }
+    }
+    for (const m of body.matchAll(/^\s*backend\b\s*("?)([A-Za-z0-9_-]*)/gm)) {
+      if (m[2] !== "gcs") found.add(`${name}: the only backend allowed is gcs, not ${m[2] || "(none)"}`);
+    }
+    for (const be of blockBodies(body, /^\s*backend\s*"?(gcs)"?\s*\{/gm)) {
+      for (const key of topLevelKeys(be.body)) {
+        if (!BACKEND_ATTRIBUTES.has(key)) found.add(`${name}: the gcs backend may set only bucket and prefix, not ${key}`);
+      }
+    }
+  }
+  for (const code of [src, stripped]) {
     for (const m of code.matchAll(TOKEN_REDIRECTS)) {
       found.add(`${name}: ${m[1]} is not allowed in infra/ (it could send the job's token elsewhere)`);
+    }
+    for (const m of code.matchAll(FORBIDDEN_WORDS)) {
+      found.add(`${name}: ${m[1]} is not allowed in infra/, in code or a comment (state encryption key providers can run commands on the runner)`);
     }
   }
   // Both the raw source and the source with comments stripped: whichever view hides a match,
@@ -189,6 +243,18 @@ export function checkTfSource(name, src) {
 /** Problems with infra/'s files and lock file, before anything runs them. */
 export function checkSource(dir) {
   const problems = [];
+  // infra/.terraform is tofu init's working directory (providers, modules, plugin cache). It is
+  // gitignored, but a force-added one would run in CI, so a committed one is refused. A local,
+  // untracked one (from your own `tofu init`) is fine; outside a git checkout it is refused.
+  if (existsSync(join(dir, ".terraform"))) {
+    let tracked;
+    try {
+      tracked = execFileSync("git", ["-C", dir, "ls-files", "--", ".terraform"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim() !== "";
+    } catch {
+      tracked = true;
+    }
+    if (tracked) problems.push(".terraform: a committed (or unverifiable) .terraform directory is not allowed in infra/; tofu init creates it");
+  }
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
     if (entry.name === ".terraform" || entry.name === ".gitignore" || entry.name === ".terraform.lock.hcl") continue;
     if (!entry.isFile() || !entry.name.endsWith(".tf")) {
