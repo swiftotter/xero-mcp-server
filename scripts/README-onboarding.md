@@ -32,27 +32,11 @@ Goal: every teammate connects to the **shared** `xero-mcp` Cloud Run service fro
    printf "%s" "<XERO_CLIENT_SECRET>" | gcloud secrets create xero-app-secret --data-file=-
    ```
 
-4. **Create the runner service account and Artifact Registry repo:**
-   ```bash
-   gcloud iam service-accounts create xero-mcp-runner \
-     --display-name="xero-mcp Cloud Run runner"
-   gcloud artifacts repositories create xero-mcp \
-     --repository-format=docker --location=us-central1
-   ```
+4. **Set up the pipeline:** run `scripts/bootstrap-ci.sh` (it prints its commands; `--execute` runs them) as a person with IAM admin on the project. It creates the tofu state bucket, the CI accounts and their keyless sign-in, the runner accounts, the custom roles and the read-only service's signing key, and prints the GitHub settings to apply. The Artifact Registry repo `xero-mcp` and the full service's `mcp-jwt-secret` predate it.
 
-5. **Build & push the image:**
-   ```bash
-   gcloud builds submit \
-     --tag us-central1-docker.pkg.dev/$PROJECT/xero-mcp/server:latest .
-   ```
+5. **Deploy:** merge to `main`. The Deploy workflow applies `infra/` (both services, their grants and secret metadata) with the built image. See README > Infrastructure.
 
-6. **Deploy the shared service:**
-   ```bash
-   ./scripts/deploy-shared.sh
-   ```
-   The script creates `mcp-jwt-secret` if needed, grants IAM on the three shared secrets, gives the runner SA permission to create per-user `xero-refresh-token-*` secrets on the fly, deploys, and prints the service URL.
-
-7. **Add the Cloud Run callback URL to the Xero app:** back in developer.xero.com → your Web app → Configuration → OAuth 2.0 redirect URIs → add `<service URL>/callback` (the deploy script prints this). Save.
+6. **Add both callback URLs to the Xero app:** back in developer.xero.com → your Web app → Configuration → OAuth 2.0 redirect URIs → add `https://xero-mcp-1074937591843.us-central1.run.app/callback` and `https://xero-mcp-ro-1074937591843.us-central1.run.app/callback`. Save.
 
 ## Per-user onboarding (~30 seconds per person)
 
@@ -105,14 +89,17 @@ Additionally, remove their Xero org membership in developer.xero.com / Xero org 
 - **Audit trail:** every Xero API call uses the caller's own refresh token, BUT Xero attributes API actions to the app name (`MCP for Accounting Software`) in History & Notes — not the OAuth user. This is a Xero platform behavior, not a server bug. Cloud Logging records `sub → tool` calls as a workaround for server-side audit. See [`DEPLOY.md`](./DEPLOY.md) for options to get real-name attribution if needed.
 - **Tenant isolation:** each MCP session spawns a fresh child process with only that user's env vars; sessions cannot read each other's data
 - **Token storage on user laptops:** Claude Desktop's encrypted credential store (per Anthropic's MCP spec, never written to plain config files)
-- **Revocation:** delete a user's `xero-refresh-token-<sub>` secret; their access fails within 1 h
+- **Consent:** our own consent page before every new client/redirect pair (signed `__Host-` cookie, CSRF-protected, can't be framed)
+- **Revocation:** write a not-before time to `mcp-revoke-xero-<sub>`; their tokens are refused within 60 s (README > Revoking a user). Deleting their `xero-refresh-token-<sub>` secret alone leaves up to 1 h of access.
+- **Read-only service:** `xero-mcp-ro` asks for read scopes only, refuses a broader grant, exposes 8 read tools and admits only allowlisted users (README > Read-only service)
 - Full threat model in the plan file
 
 ## CI / CD
 
-Two GitHub Actions workflows ship in `.github/workflows/`:
+Three GitHub Actions workflows ship in `.github/workflows/`:
 
-- **`ci.yaml`** — runs on every PR + push to `main`. Lints, builds the TypeScript, runs the Docker build + a `/status`-based smoke test.
-- **`deploy.yaml`** — runs on push to `main` (or via `workflow_dispatch`). Submits Cloud Build to push `<region>-docker.pkg.dev/$PROJECT/xero-mcp/server:<sha>`, retags `:latest`, then `gcloud run services update xero-mcp` so the new image rolls out.
+- **`ci.yaml`**: every PR and push to `main`. Lint, build, every verify script, and a Docker build with the deploy smoke run against it.
+- **`plan.yml`**: every PR. `tofu fmt`/`validate` and the plan guard's tests without credentials, then `tofu plan` as the read-only plan account, posted as a comment.
+- **`deploy.yaml`**: push to `main` (or by hand with `image_tag`). Builds and pushes the image, then plans, guards and applies `infra/`, verifies and smoke-tests both services, and rolls back the image on failure.
 
-The deploy workflow expects a single repo secret: `GCP_SA_KEY` (the deployer service-account JSON). The deployer SA needs: `roles/cloudbuild.builds.editor`, `roles/artifactregistry.writer`, `roles/run.admin`, `roles/iam.serviceAccountUser` (on the runner SA), `roles/logging.viewer`. Setup commands are in the project root or run them by hand following the pattern in `swiftotter/verdict` and `swiftotter/cove`.
+No stored GCP credential: both workflows that touch GCP sign in through Workload Identity Federation, set up by `scripts/bootstrap-ci.sh`, and read `GCP_WIF_PROVIDER`, `GCP_PLAN_SA` and `GCP_DEPLOYER_SA` from repository variables.

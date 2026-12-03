@@ -33,7 +33,7 @@
  * credential. The old `disableOldVersions` disabled every ENABLED version except the one it
  * had just written, so two overlapping instances each treated the other's newer version as
  * old and disabled it — leaving no enabled version and a user who cannot authenticate at all
- * until someone re-runs the bootstrap script. `versionsToDestroy` makes that impossible by
+ * until the user disconnects and reconnects the connector. `versionsToDestroy` makes that impossible by
  * construction.
  */
 

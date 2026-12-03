@@ -59,7 +59,12 @@ try {
 
   console.log("=== Post-deploy smoke against a local entrypoint ===\n");
   passed = report(
-    await runSmoke({ baseUrl: BASE, expectXeroClientId: XERO_APP_CLIENT_ID, statusAttempts: 1 }),
+    await runSmoke({
+      baseUrl: BASE,
+      expectXeroClientId: XERO_APP_CLIENT_ID,
+      requireConsent: true,
+      statusAttempts: 1,
+    }),
   );
 
   console.log("\n=== The smoke must fail against a mismatched public URL ===\n");

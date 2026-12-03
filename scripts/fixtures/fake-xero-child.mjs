@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Minimal fake Xero MCP stdio child, used by scripts/verify-stateless-mcp.mjs.
+// Minimal fake Xero MCP stdio child, used by scripts/verify-stateless-mcp.mjs and
+// scripts/verify-oauth-hardening.mjs.
 //
 // Speaks newline-delimited JSON-RPC (the MCP stdio framing) so the real
 // ChildPool can spawn and drive it exactly as it would the production child.
@@ -76,6 +77,9 @@ function handle(line) {
     const payload = {
       pid: process.pid,
       hasJwtSecret: Boolean(process.env.MCP_JWT_SECRET),
+      hasRoJwtSecret: Boolean(process.env.MCP_RO_JWT_SECRET),
+      readOnly: process.env.READ_ONLY ?? null,
+      secretPrefix: process.env.XERO_REFRESH_TOKEN_SECRET_PREFIX ?? null,
       disableLocalFiles: process.env.XERO_MCP_DISABLE_LOCAL_FILES ?? null,
       userName: process.env.XERO_USER_NAME ?? null,
       secretName: process.env.XERO_REFRESH_TOKEN_SECRET_NAME ?? null,

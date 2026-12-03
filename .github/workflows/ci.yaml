@@ -20,14 +20,14 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
           # Full history so the PR audit below can read the base branch's lockfile.
           fetch-depth: 0
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 20
           cache: npm
@@ -124,18 +124,33 @@ jobs:
       - name: Verify Claude-account write gate
         run: npm run verify:claude-account
 
+      # Consent page, CSRF, the state cookie, EXTRA_ALLOWED_REDIRECTS, the mode
+      # claim, revocation (refresh, /mcp, cache) and HS256 pinning, through the
+      # real OAuth routes.
+      - name: Verify OAuth hardening
+        run: npm run verify:oauth-hardening
+
+      # READ_ONLY=1: exact read scopes, refusal of a broader grant, the sign-in
+      # allowlist, the separate key and prefix, and exactly 8 tools end to end.
+      - name: Verify read-only mode
+        run: npm run verify:read-only
+
+      # The guard deploy.yaml runs on every tofu plan before apply.
+      - name: Verify tofu plan guard
+        run: npm run verify:tofu-guard
+
   docker-build:
     name: Docker build
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
       - name: Set up Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: 20
 

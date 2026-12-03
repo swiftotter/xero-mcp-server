@@ -1,0 +1,136 @@
+name: Plan
+
+# Shows, on every pull request, exactly what merging it would change in Google Cloud: a
+# `tofu plan` of infra/ against the image production runs now, checked by the plan guard
+# (.github/scripts/check-tofu-plan.mjs). Signs in as the read-only plan account, so it can
+# never change anything. Read the plan before approving.
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: plan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # No credentials: formatting, validity and the plan guard's own tests. Runs for every pull
+  # request, Dependabot's provider bumps included.
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 20
+      - name: Install OpenTofu 1.13.2 (checksum-pinned)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo tofu.tar.gz https://github.com/opentofu/opentofu/releases/download/v1.13.2/tofu_1.13.2_linux_amd64.tar.gz
+          echo "ac05d9952662c7db28dd57e93f0a68018837bfdf9342384ec0987977c16a9645  tofu.tar.gz" | sha256sum -c -
+          mkdir -p tofu-bin && tar -xzf tofu.tar.gz -C tofu-bin tofu && rm tofu.tar.gz
+          echo "$RUNNER_TEMP/tofu-bin" >> "$GITHUB_PATH"
+      - run: tofu fmt -check -recursive
+        working-directory: infra
+      - run: tofu init -input=false -lockfile=readonly -backend=false
+        working-directory: infra
+      - run: tofu validate
+        working-directory: infra
+      - name: Plan guard tests
+        run: node scripts/verify-tofu-guard.mjs
+
+  plan:
+    # Fork and Dependabot pull requests get no sign-in token. A skipped job counts as passing.
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # keyless sign-in as the read-only plan account
+      pull-requests: write # the plan comment
+    defaults: { run: { working-directory: infra } }
+    steps:
+      - name: Check the pipeline is set up
+        working-directory: .
+        env:
+          PROVIDER: ${{ vars.GCP_WIF_PROVIDER }}
+          PLAN_SA: ${{ vars.GCP_PLAN_SA }}
+        run: |
+          if [ -z "$PROVIDER" ] || [ -z "$PLAN_SA" ]; then
+            echo "::error::GCP_WIF_PROVIDER and GCP_PLAN_SA are not set. Run scripts/bootstrap-ci.sh first (README > Infrastructure)."
+            exit 1
+          fi
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 20
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
+          service_account: ${{ vars.GCP_PLAN_SA }}
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      - name: Install OpenTofu 1.13.2 (checksum-pinned)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo tofu.tar.gz https://github.com/opentofu/opentofu/releases/download/v1.13.2/tofu_1.13.2_linux_amd64.tar.gz
+          echo "ac05d9952662c7db28dd57e93f0a68018837bfdf9342384ec0987977c16a9645  tofu.tar.gz" | sha256sum -c -
+          mkdir -p tofu-bin && tar -xzf tofu.tar.gz -C tofu-bin tofu && rm tofu.tar.gz
+          echo "$RUNNER_TEMP/tofu-bin" >> "$GITHUB_PATH"
+      - run: tofu init -input=false -lockfile=readonly -backend-config="bucket=internal-mcps-496022-xero-mcp-tofu-state"
+      - name: Plan (against the image production runs)
+        id: plan
+        run: |
+          # Without pipefail a failed plan piped through tee would pass.
+          set -o pipefail
+          IMAGE=$(gcloud run services describe xero-mcp --region us-central1 --format='value(spec.template.spec.containers[0].image)')
+          tofu plan -input=false -lock=false -no-color -out=plan.out -var "image=${IMAGE}" | tee plan.txt
+      - name: Plan guard
+        id: guard
+        run: |
+          set -o pipefail
+          tofu show -json plan.out > plan.json
+          node ../.github/scripts/check-tofu-plan.mjs plan.json | tee guard.txt
+      - name: Post the plan
+        if: always() && steps.plan.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          OUTCOME: ${{ steps.plan.outcome }}
+          GUARD: ${{ steps.guard.outcome }}
+        run: |
+          marker='<!-- tofu-plan -->'
+          summary=$(grep -E '^(Plan:|No changes\.)' plan.txt | tail -1 || true)
+          [ "$OUTCOME" = success ] || summary="**The plan failed.** See the run log."
+          {
+            echo "$marker"
+            echo "### tofu plan: ${summary:-no summary}"
+            echo
+            if [ "$GUARD" = success ]; then
+              echo "Plan guard: passed."
+            elif [ "$OUTCOME" = success ]; then
+              echo "**Plan guard: refused.**"
+              echo '```'
+              cat guard.txt 2>/dev/null || true
+              echo '```'
+            fi
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            echo '```'
+            tail -c 60000 plan.txt
+            echo '```'
+            echo "</details>"
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+            -q ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -F body=@comment.md >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -F body=@comment.md >/dev/null
+          fi

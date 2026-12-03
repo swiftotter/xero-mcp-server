@@ -21,7 +21,7 @@
     "lint:fix": "eslint --fix",
     "lint": "eslint .",
     "smoke": "node scripts/smoke.mjs",
-    "test": "npm run lint && npm run verify:deps && npm run verify:fs-guard && npm run verify:stateless && npm run verify:schemas && npm run verify:confirmation-gate && npm run verify:account-names && npm run verify:auth-recovery && npm run verify:claude-account && npm run verify:audit-gate && npm run verify:smoke",
+    "test": "npm run lint && npm run verify:deps && npm run verify:fs-guard && npm run verify:stateless && npm run verify:schemas && npm run verify:confirmation-gate && npm run verify:account-names && npm run verify:auth-recovery && npm run verify:claude-account && npm run verify:audit-gate && npm run verify:oauth-hardening && npm run verify:read-only && npm run verify:tofu-guard && npm run verify:smoke",
     "verify:deps": "node scripts/verify-deps.mjs",
     "verify:fs-guard": "node scripts/verify-attachment-fs-guard.mjs",
     "verify:stateless": "node scripts/verify-stateless-mcp.mjs",
@@ -32,6 +32,9 @@
     "verify:claude-account": "node scripts/verify-claude-account.mjs",
     "verify:smoke": "node scripts/verify-smoke.mjs",
     "verify:audit-gate": "node scripts/verify-audit-gate.mjs",
+    "verify:oauth-hardening": "node scripts/verify-oauth-hardening.mjs",
+    "verify:read-only": "node scripts/verify-read-only.mjs",
+    "verify:tofu-guard": "node scripts/verify-tofu-guard.mjs",
     "smoke:deploy": "node scripts/smoke-deploy.mjs"
   },
   "dependencies": {

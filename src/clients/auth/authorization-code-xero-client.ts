@@ -9,6 +9,11 @@ import {
 
 const ACCESS_TOKEN_REFRESH_BUFFER_SECONDS = 60;
 
+// The recovery for a dead stored refresh token: signing in again through the
+// client stores a fresh one (oauth-server.ts persistXeroRefreshToken).
+const RECONNECT_HINT =
+  "Disconnect and reconnect the Xero connector in your MCP client (in Claude: Settings > Connectors) to sign in to Xero again";
+
 function detailOf(error: unknown): string {
   const err = ensureError(error);
   const responseData = (error as AxiosError).response?.data;
@@ -92,7 +97,7 @@ export class AuthorizationCodeXeroClient extends MCPXeroClient {
    * expiry is enough — and is all that should happen. In particular `currentRefreshToken` is
    * left alone: clearing it would make `usedCachedToken` false on the next attempt, which
    * disables the `invalid_grant` retry below and converts a recoverable rotation race into a
-   * "re-run the bootstrap script" dead end.
+   * "disconnect and reconnect the connector" dead end.
    */
   public invalidateAccessToken(): void {
     this.accessTokenExpiresAt = 0;
@@ -142,11 +147,11 @@ export class AuthorizationCodeXeroClient extends MCPXeroClient {
       // invalid_grant: our cached token may be stale because a concurrent child
       // (e.g. one draining during a rolling deploy) rotated it in Secret Manager
       // after we last read it. Re-read versions/latest ONCE and retry before the
-      // hard re-bootstrap error — single-use rotation makes this a real window.
+      // hard "reconnect" error — single-use rotation makes this a real window.
       const latest = await this.readLatestRefreshToken();
       if (latest === this.currentRefreshToken) {
         throw new Error(
-          `Xero refused the stored refresh token. Re-run the bootstrap script (bin/xero-oauth-bootstrap.ts) for this user. Underlying: ${detailOf(error)}`,
+          `Xero refused the stored refresh token. ${RECONNECT_HINT}. Underlying: ${detailOf(error)}`,
         );
       }
       this.currentRefreshToken = latest;
@@ -158,7 +163,7 @@ export class AuthorizationCodeXeroClient extends MCPXeroClient {
         );
       } catch (retryError) {
         throw new Error(
-          `Xero refused the stored refresh token even after reloading the latest secret version. Re-run the bootstrap script (bin/xero-oauth-bootstrap.ts) for this user. Underlying: ${detailOf(retryError)}`,
+          `Xero refused the stored refresh token even after reloading the latest secret version. ${RECONNECT_HINT}. Underlying: ${detailOf(retryError)}`,
         );
       }
     }
@@ -205,8 +210,7 @@ export class AuthorizationCodeXeroClient extends MCPXeroClient {
     const newest = newestEnabledVersion(versions);
     if (!newest) {
       throw new Error(
-        `Secret ${this.secretName} has no enabled version. Re-run the bootstrap script ` +
-          `(bin/xero-oauth-bootstrap.ts) for this user.`,
+        `Secret ${this.secretName} has no enabled version. ${RECONNECT_HINT}.`,
       );
     }
 
@@ -214,7 +218,7 @@ export class AuthorizationCodeXeroClient extends MCPXeroClient {
     const data = version.payload?.data;
     if (!data) {
       throw new Error(
-        `Secret ${this.secretName} has no payload. Run the bootstrap script for this user.`,
+        `Secret ${this.secretName} has no payload. ${RECONNECT_HINT}.`,
       );
     }
     const token =

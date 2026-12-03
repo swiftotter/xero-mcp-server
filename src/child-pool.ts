@@ -29,6 +29,7 @@ import type {
 } from "@modelcontextprotocol/sdk/types.js";
 
 import { DISABLE_LOCAL_FILES_ENV } from "./helpers/local-file-access.js";
+import type { ServerMode } from "./server-mode.js";
 
 // Each child is a full Node process (secret-manager + axios + xero-node), so
 // resident memory, not CPU, is the binding constraint on the single 2Gi instance.
@@ -83,6 +84,10 @@ export type ChildPoolConfig = {
   projectId: string;
   xeroAppClientId: string;
   xeroAppClientSecret: string;
+  /** "ro" makes every child register only the read-only tools. Defaults to "full". */
+  mode?: ServerMode;
+  /** Secret Manager prefix of the per-user refresh-token secrets, e.g. `xero-refresh-token-`. */
+  refreshTokenSecretPrefix: string;
   /** Defaults: MCP_MAX_CHILDREN env, else 16. */
   maxChildren?: number;
   /** Defaults: 10 minutes. */
@@ -185,8 +190,12 @@ export class ChildPool {
         ...childEnv(),
         XERO_APP_CLIENT_ID: this.config.xeroAppClientId,
         XERO_APP_CLIENT_SECRET: this.config.xeroAppClientSecret,
-        XERO_REFRESH_TOKEN_SECRET_NAME: `projects/${this.config.projectId}/secrets/xero-refresh-token-${sub}`,
+        XERO_REFRESH_TOKEN_SECRET_NAME: `projects/${this.config.projectId}/secrets/${this.config.refreshTokenSecretPrefix}${sub}`,
+        XERO_REFRESH_TOKEN_SECRET_PREFIX: this.config.refreshTokenSecretPrefix,
         XERO_USER_NAME: name,
+        // Set explicitly, never inherited: the child decides which tools exist
+        // from this alone, so a read-only parent always has read-only children.
+        READ_ONLY: this.config.mode === "ro" ? "1" : "0",
         // The child runs untrusted multi-user tool calls and shares the parent's
         // secrets via its environment. Forbid local-filesystem tool args so a
         // caller can't read /proc/self/environ or overwrite server code.
@@ -296,7 +305,8 @@ export class ChildPool {
 }
 
 // Env passed through to each per-user child. We deliberately do NOT copy the
-// whole parent process.env: it holds MCP_JWT_SECRET — the HS256 key that signs
+// whole parent process.env: it holds MCP_JWT_SECRET (MCP_RO_JWT_SECRET on the
+// read-only service) — the HS256 key that signs
 // EVERY user's access token — so leaking it (e.g. via a child reading its own
 // /proc/self/environ) would let an attacker forge tokens for any user. The
 // child authenticates only to Xero and Secret Manager, so it needs system /
@@ -327,7 +337,7 @@ const CHILD_ENV_ALLOWED_PREFIXES = [
   "K_", // Cloud Run-injected K_SERVICE / K_REVISION / ...
 ];
 // Never forward these to a child even if a future allowlist entry would match.
-const CHILD_ENV_DENYLIST = new Set(["MCP_JWT_SECRET"]);
+const CHILD_ENV_DENYLIST = new Set(["MCP_JWT_SECRET", "MCP_RO_JWT_SECRET"]);
 
 export function childEnv(): Record<string, string> {
   const out: Record<string, string> = {};

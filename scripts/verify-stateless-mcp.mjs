@@ -50,6 +50,9 @@ const server = spawn("node", [ENTRYPOINT], {
     XERO_APP_CLIENT_SECRET: "verify-app-secret",
     MCP_JWT_SECRET: JWT_SECRET,
     MCP_SERVER_ENTRYPOINT: FAKE_CHILD,
+    // No Google credentials here, and the revocation check fails closed without
+    // them. scripts/verify-oauth-hardening.mjs covers revocation itself.
+    MCP_REVOCATION_CHECK: "disabled-for-local-testing",
   },
   stdio: ["ignore", "pipe", "inherit"],
 });

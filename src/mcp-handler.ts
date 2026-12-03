@@ -11,6 +11,8 @@
  *
  * Per request:
  *   1. Validate the bearer JWT (mcp SDK's requireBearerAuth) → verified `sub`.
+ *      The verifier also checks the token's mode claim and the user's
+ *      revocation "not before" (oauth-server.ts verifyAccessToken).
  *   2. `pool.acquire(sub)` get-or-(lazily-)spawns this user's long-lived child
  *      (see child-pool.ts), keyed by `sub` — NEVER by a client-supplied header.
  *   3. Create a FRESH stateless transport and `relay` each JSON-RPC message to
@@ -69,6 +71,10 @@ export function buildMcpRouter(config: McpHandlerConfig): McpRouter {
     projectId: config.projectId,
     xeroAppClientId: config.xeroAppClientId,
     xeroAppClientSecret: config.xeroAppClientSecret,
+    // Taken from the provider so the children always match the OAuth side:
+    // the same refresh-token secrets, and read-only tools on a read-only server.
+    mode: config.provider.mode,
+    refreshTokenSecretPrefix: config.provider.refreshTokenPrefix,
   });
 
   const bearerAuth = requireBearerAuth({ verifier: config.provider });

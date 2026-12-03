@@ -15,6 +15,43 @@ No CLI, no config-file editing, no tokens to share. Every Xero write is auto-ann
 Operational docs:
 - [`scripts/README-onboarding.md`](scripts/README-onboarding.md) — admin runbook for first-time GCP setup and per-user onboarding
 - [`scripts/DEPLOY.md`](scripts/DEPLOY.md) — what's deployed today, how to ship updates, verification snippets, troubleshooting
+- [Infrastructure](#infrastructure) — `infra/` (OpenTofu), the plan and deploy workflows, and one-time setup
+
+#### Read-only service (`xero-mcp-ro`)
+
+A second Cloud Run service, `xero-mcp-ro`, runs the same image with `READ_ONLY=1`, at `https://xero-mcp-ro-1074937591843.us-central1.run.app/mcp`. It is for agents that only need to look things up (for example the ops agents signing in as `ops-agents@swiftotter.com`), and it can't change anything in Xero:
+
+- **It asks Xero for read scopes only, and refuses anything more.** Exactly `openid profile email offline_access accounting.contacts.read accounting.settings.read accounting.invoices.read accounting.manualjournals.read accounting.reports.balancesheet.read`. If the grant Xero returns at `/callback` contains any other scope, or doesn't say which scopes it holds, sign-in is refused and nothing is stored. Scope names per [Xero's scopes guide](https://developer.xero.com/documentation/guides/oauth2/scopes/): credit notes are read under `accounting.invoices.read`, accounts and tracking categories under `accounting.settings.read`.
+- **It has 8 tools, all read-only:** `get-contact`, `list-contacts`, `list-accounts`, `list-tracking-categories`, `list-invoices`, `list-credit-notes`, `list-manual-journals`, `list-report-balance-sheet`.
+- **Only allowlisted Xero users can sign in.** `READ_ONLY_ALLOWED_EMAILS` (a verified Xero email) and `READ_ONLY_ALLOWED_XERO_USER_IDS` are checked at `/callback`, before any token is stored or issued. Both are set in `infra/variables.tf`.
+- **Its tokens and the full service's tokens can't be swapped.** It signs with its own key (`xero-ro-mcp-jwt-secret`, which its runner can read and the full service's can't), puts `mode: "ro"` in every token, and stores refresh tokens as `xero-ro-refresh-token-<xero_userid>`. Each service refuses the other's tokens even if the keys matched.
+
+Add it in Claude the same way as the full service, with the `-ro` URL.
+
+#### Consent page
+
+The first time a client connects, both services show a page naming the client, its exact redirect URI and the Xero scopes it will get, with Approve and Deny buttons. Approving remembers that client and redirect URI for 30 days in a signed `__Host-` cookie, so reconnecting skips the page. The form is CSRF-protected and the page can't be framed. This follows the MCP security guidance on [confused-deputy attacks](https://modelcontextprotocol.io/specification/2025-11-25/basic/security_best_practices#confused-deputy-problem): a client can't use our Xero app's earlier approval to get a token silently.
+
+Redirect URIs allowed: Claude's own callbacks, loopback (for local clients), and any listed in `EXTRA_ALLOWED_REDIRECTS` (comma-separated `https://` URLs, matched exactly).
+
+#### Revoking a user
+
+Our tokens are stateless (1-hour access, 30-day refresh). To cut one user off without signing out everyone else, write a "not before" time for them. Every token issued to them before it is refused, on refresh and on every `/mcp` request, within 60 seconds.
+
+```bash
+SUB=<their xero_userid>          # from the [oauth] log lines, or the Xero org's Users page
+PREFIX=mcp-revoke-xero-          # the full service; mcp-revoke-xero-ro- for xero-mcp-ro
+# First time for this user:
+date -u +%Y-%m-%dT%H:%M:%SZ | gcloud secrets create "${PREFIX}${SUB}" \
+  --project=internal-mcps-496022 --replication-policy=automatic --data-file=-
+# Already has one (revoking again):
+date -u +%Y-%m-%dT%H:%M:%SZ | gcloud secrets versions add "${PREFIX}${SUB}" \
+  --project=internal-mcps-496022 --data-file=-
+```
+
+The value is a UTC time (or epoch seconds), read from stdin, so nothing lands in shell history. Revoking ends their current sessions. They can sign in again afterwards unless you also remove their Xero access or, for `xero-mcp-ro`, take them off the allowlist. To lift a revocation, delete the secret (`gcloud secrets delete "${PREFIX}${SUB}" --project=internal-mcps-496022`). Don't disable its version: a revocation that can't be read fails closed, so the user would get errors rather than access.
+
+Each runner can read only its own service's revocation secrets. If Secret Manager can't answer (anything but "no such secret"), the request is refused rather than allowed.
 
 ### 2. Local stdio (upstream pattern)
 
@@ -243,6 +280,17 @@ NOTE: For Windows ensure the `args` path escapes the `\` between folders ie. `"C
   }
 }
 ```
+
+## Infrastructure
+
+Everything the two services run on is OpenTofu in [`infra/`](infra/): both Cloud Run services, their runner accounts (`xero-mcp-runner`, `xero-ro-mcp-runner`), the Xero and signing-key secrets (metadata only, never values) and every IAM grant the runners hold. Grants are additive `google_*_iam_member` resources, so grants other MCPs hold in the shared project are untouched. Per-user secret grants are conditioned on a name prefix, using the project number, as Secret Manager requires.
+
+- **On a pull request**, `.github/workflows/plan.yml` runs `tofu plan` against the image production runs now and posts it as a comment. A plan guard (`.github/scripts/check-tofu-plan.mjs`) refuses any change granting more than `infra/` is meant to, such as an unconditional Secret Manager role or a grant to anyone but the two runners. Read the plan before approving.
+- **On merge to main**, `.github/workflows/deploy.yaml` builds the image, plans with it, runs the guard again and applies, then smoke-tests both services and rolls back the image if either fails.
+- **Both sign in keylessly** through Workload Identity Federation: the plan as a read-only account, the deploy as `xero-mcp-deployer` and only from the `production` environment on main. No JSON key is stored.
+- **One-time setup** that the pipeline must not be able to change about itself (the state bucket, the CI accounts and their sign-in, custom roles, which accounts may act as which) is [`scripts/bootstrap-ci.sh`](scripts/bootstrap-ci.sh). It prints its commands by default; `--execute` runs them, and it is safe to re-run.
+
+`scripts/deploy-shared.sh` is retired; it now only points here.
 
 ## License
 

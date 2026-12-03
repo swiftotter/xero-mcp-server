@@ -46,7 +46,7 @@ export abstract class MCPXeroClient extends XeroClient {
    *
    * Implementations must NOT discard the refresh token — for the authorization-code client
    * that would skip the `invalid_grant` recovery which re-reads Secret Manager, and turn a
-   * self-healing race into a "re-run the bootstrap script" dead end.
+   * self-healing race into a "disconnect and reconnect the connector" dead end.
    */
   public abstract invalidateAccessToken(): void;
 
