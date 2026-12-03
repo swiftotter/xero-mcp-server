@@ -1,8 +1,8 @@
 name: Deploy
 
 # Runs on merge to main. Builds the image, then `tofu apply` sets both Cloud Run services
-# (xero-mcp and the read-only xero-mcp-ro), their runner grants and their secrets' metadata to
-# exactly what infra/ says, running that image. Then it smokes both and rolls back on failure.
+# (xero-mcp and the read-only xero-mcp-ro) and their secrets' metadata to exactly what infra/
+# says, running that image. No IAM: every grant lives in scripts/bootstrap-ci.sh. Then it smokes both and rolls back on failure.
 # Signs in keylessly (Workload Identity Federation) as the deploy account, which only jobs in
 # this repo's `production` environment on main can do (scripts/bootstrap-ci.sh, step 4).
 on:
