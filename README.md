@@ -283,12 +283,28 @@ NOTE: For Windows ensure the `args` path escapes the `\` between folders ie. `"C
 
 ## Infrastructure
 
-Everything the two services run on is OpenTofu in [`infra/`](infra/): both Cloud Run services, their runner accounts (`xero-mcp-runner`, `xero-ro-mcp-runner`), the Xero and signing-key secrets (metadata only, never values) and every IAM grant the runners hold. Grants are additive `google_*_iam_member` resources, so grants other MCPs hold in the shared project are untouched. Per-user secret grants are conditioned on a name prefix, using the project number, as Secret Manager requires.
+The pipeline is zero trust: **CI can't change IAM at all.** It is split in two:
 
-- **On a pull request**, `.github/workflows/plan.yml` runs `tofu plan` against the image production runs now and posts it as a comment. A plan guard (`.github/scripts/check-tofu-plan.mjs`) refuses any change granting more than `infra/` is meant to, such as an unconditional Secret Manager role or a grant to anyone but the two runners. Read the plan before approving. Before anything signs in, a source guard (same script, `--source`) refuses an `infra/` that uses any provider but google, a data source, a module, or a function that reads the runner's files: `tofu plan` runs the configuration with real credentials. `infra/`, `.github/`, `scripts/smoke-deploy.mjs` and `scripts/bootstrap-ci.sh` need the security team's review (CODEOWNERS).
-- **On merge to main**, `.github/workflows/deploy.yaml` builds the image, plans with it, runs the guard again and applies, then smoke-tests both services and rolls back the image if either fails.
+- **[`infra/`](infra/) (OpenTofu, applied by CI)** holds only the two Cloud Run services and the four named secrets' metadata (never a value, never who can read one).
+- **[`scripts/bootstrap-ci.sh`](scripts/bootstrap-ci.sh) (run by a person)** holds every grant and account:
+  - the runner accounts (`xero-mcp-runner`, `xero-ro-mcp-runner`), the named secrets each reads, and their per-user secret grants, conditioned on a name prefix using the project number as Secret Manager requires;
+  - who may invoke the two services;
+  - who may act as the runners;
+  - the CI accounts, their keyless sign-in, the custom roles and the state bucket.
+
+  It prints its commands by default; `--execute` runs them, and it is safe to re-run. Change IAM by changing this script in a pull request, then running it.
+
+How CI applies `infra/`:
+
+- **On a pull request**, `.github/workflows/plan.yml` runs `tofu plan` against the images production runs now and posts it as a comment. Read the plan before approving.
+- **Two guards in `.github/scripts/check-tofu-plan.mjs`:**
+  - **The plan guard** refuses any IAM change, any delete or replacement, a service running as anything but its own runner, and a secret outside the four.
+  - **The source guard** (`--source`) runs before anything signs in, because `tofu plan` runs the configuration with real credentials. It refuses an `infra/` with any IAM or account resource, any provider but google, a data source, a module, or a function that reads the runner's files.
+- **CODEOWNERS:** `infra/`, `.github/`, `scripts/smoke-deploy.mjs` and `scripts/bootstrap-ci.sh` need the security team's review.
+- **On merge to main**, `.github/workflows/deploy.yaml` builds the image, plans with it, runs the guard again and applies. It then smoke-tests both services, and if either fails, rolls each back to the image it last ran.
 - **Both sign in keylessly** through Workload Identity Federation: the plan as a read-only account, the deploy as `xero-mcp-deployer` and only from the `production` environment on main. No JSON key is stored.
-- **One-time setup** that the pipeline must not be able to change about itself (the state bucket, the CI accounts and their sign-in, custom roles, which accounts may act as which) is [`scripts/bootstrap-ci.sh`](scripts/bootstrap-ci.sh). It prints its commands by default; `--execute` runs them, and it is safe to re-run.
+  - The deployer can roll the two services (as their runners), push images, and update the four secrets' settings.
+  - Neither account holds any IAM permission.
 
 `scripts/deploy-shared.sh` is retired; it now only points here.
 

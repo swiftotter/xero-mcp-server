@@ -32,9 +32,9 @@ Goal: every teammate connects to the **shared** `xero-mcp` Cloud Run service fro
    printf "%s" "<XERO_CLIENT_SECRET>" | gcloud secrets create xero-app-secret --data-file=-
    ```
 
-4. **Set up the pipeline:** run `scripts/bootstrap-ci.sh` (it prints its commands; `--execute` runs them) as a person with IAM admin on the project. It creates the tofu state bucket, the CI accounts and their keyless sign-in, the runner accounts, the custom roles and the read-only service's signing key, and prints the GitHub settings to apply. The Artifact Registry repo `xero-mcp` and the full service's `mcp-jwt-secret` predate it.
+4. **Set up the pipeline:** run `scripts/bootstrap-ci.sh` (it prints its commands; `--execute` runs them) as a person with IAM admin on the project. It creates the tofu state bucket, the CI accounts and their keyless sign-in, the runner accounts and every grant they hold, the custom roles and the read-only service's signing key, and prints the GitHub settings to apply. It is the only place IAM changes: CI can't. The Artifact Registry repo `xero-mcp` and the full service's `mcp-jwt-secret` predate it.
 
-5. **Deploy:** merge to `main`. The Deploy workflow applies `infra/` (both services, their grants and secret metadata) with the built image. See README > Infrastructure.
+5. **Deploy:** merge to `main`. The Deploy workflow applies `infra/` (both services and the secrets' metadata) with the built image. See README > Infrastructure.
 
 6. **Add both callback URLs to the Xero app:** back in developer.xero.com → your Web app → Configuration → OAuth 2.0 redirect URIs → add `https://xero-mcp-1074937591843.us-central1.run.app/callback` and `https://xero-mcp-ro-1074937591843.us-central1.run.app/callback`. Save.
 

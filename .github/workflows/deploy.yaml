@@ -194,40 +194,48 @@ jobs:
         working-directory: infra
         run: tofu init -input=false -lockfile=readonly -backend-config="bucket=${TOFU_STATE_BUCKET}"
 
-      # What to roll back to if the smoke test fails: the digest-pinned image of
-      # the revision serving right now. A failed lookup fails the job BEFORE the
-      # update — never deploy without a rollback target, since a silently empty
-      # one would skip the rollback and leave a bad deploy live.
-      - name: Record the currently serving image
+      # What to roll back to if the smoke test fails: for EACH service, the image of
+      # the revision serving it right now, so each goes back to what it last ran.
+      # xero-mcp needs one: a failed lookup fails the job BEFORE the update, since a
+      # silently empty target would skip the rollback and leave a bad deploy live.
+      # xero-mcp-ro may have none of its own yet (its first deploy replaces the
+      # placeholder image scripts/bootstrap-ci.sh gave it); then its rollback is skipped.
+      - name: Record the currently serving images
         id: prev
         run: |
-          # The revision taking the most traffic, not latestReadyRevisionName:
-          # those differ if someone pinned traffic by hand.
-          SERVICE_JSON=$(gcloud run services describe "${SERVICE_NAME}" \
-            --project="${GCP_PROJECT}" \
-            --region="${GCP_REGION}" \
-            --format=json)
-          PREV_REVISION=$(jq -r '[.status.traffic[]? | select(.revisionName != null)] | max_by(.percent) | .revisionName // empty' <<<"${SERVICE_JSON}")
-          PREV_IMAGE=""
-          if [ -n "${PREV_REVISION}" ]; then
-            PREV_IMAGE=$(gcloud run revisions describe "${PREV_REVISION}" \
-              --project="${GCP_PROJECT}" \
-              --region="${GCP_REGION}" \
-              --format="value(spec.containers[0].image)")
-          fi
-          if [ -z "${PREV_IMAGE}" ]; then
-            echo "::warning::No serving revision found; this deploy has no rollback target."
-          fi
-          # tofu takes the image by registry path; a revision reports it as path@digest or path:tag.
+          # A failed gcloud inside serving_image must fail the step, not yield an empty image.
+          set -o pipefail
+          shopt -s inherit_errexit
           REGISTRY="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${IMAGE_NAME}"
-          if [ -n "${PREV_IMAGE}" ] && [[ "${PREV_IMAGE}" != "${REGISTRY}"[:@]* ]]; then
-            echo "::warning::Serving image ${PREV_IMAGE} is not from ${REGISTRY}; no rollback target."
-            PREV_IMAGE=""
+          serving_image() {
+            # The revision taking the most traffic, not latestReadyRevisionName:
+            # those differ if someone pinned traffic by hand.
+            local json rev img=""
+            json=$(gcloud run services describe "$1" --project="${GCP_PROJECT}" --region="${GCP_REGION}" --format=json)
+            rev=$(jq -r '[.status.traffic[]? | select(.revisionName != null)] | max_by(.percent) | .revisionName // empty' <<<"${json}")
+            if [ -n "${rev}" ]; then
+              img=$(gcloud run revisions describe "${rev}" --project="${GCP_PROJECT}" --region="${GCP_REGION}" \
+                --format="value(spec.containers[0].image)")
+            fi
+            # tofu takes the image by registry path; a revision reports it as path@digest or path:tag.
+            if [ -n "${img}" ] && [[ "${img}" != "${REGISTRY}"[:@]* ]]; then
+              echo "::warning::$1 serves ${img}, which is not from ${REGISTRY}; it has no rollback target." >&2
+              img=""
+            fi
+            echo "$1 currently serving: ${rev:-none} ${img:-none}" >&2
+            printf '%s' "${img}"
+          }
+          PREV_IMAGE=$(serving_image "${SERVICE_NAME}")
+          PREV_RO_IMAGE=$(serving_image "${RO_SERVICE_NAME}")
+          if [ -z "${PREV_IMAGE}" ]; then
+            echo "::warning::${SERVICE_NAME} has no serving revision; this deploy has no rollback target."
           fi
-          echo "Currently serving: ${PREV_REVISION:-none} ${PREV_IMAGE}"
+          if [ -z "${PREV_RO_IMAGE}" ]; then
+            echo "::warning::${RO_SERVICE_NAME} has no earlier image of its own; a rollback would leave it on the new image."
+          fi
           {
-            echo "revision=${PREV_REVISION}"
             echo "image=${PREV_IMAGE}"
+            echo "ro_image=${PREV_RO_IMAGE}"
           } >> "$GITHUB_OUTPUT"
 
       # Plan, refuse anything the plan guard refuses, then apply exactly that plan. The image is
@@ -314,41 +322,60 @@ jobs:
             smoke
           fi
 
-      # Only when the new revision actually took traffic (update succeeded) and a
-      # later check failed; if the revision never became ready, Cloud Run already
-      # left traffic on the old one. Redeploys the previous IMAGE rather than
-      # pinning traffic with update-traffic --to-revisions: a pin would leave
-      # every later deploy's revision at 0% and fail the 100%-traffic check above.
-      # Rolls both services back through the same tofu apply, so infra/ stays the only thing
-      # that changes them. Only the image goes back; the rest of infra/ (grants, settings) stays
-      # as merged, which is what the next deploy would apply anyway.
-      - name: Roll back to the previous image
+      # Only when the new revision actually took traffic (update ran) and a later
+      # check failed; if the revision never became ready, Cloud Run already left
+      # traffic on the old one. Redeploys the previous IMAGE rather than pinning
+      # traffic with update-traffic --to-revisions: a pin would leave every later
+      # deploy's revision at 0% and fail the 100%-traffic check above.
+      # Goes through the same guarded tofu apply, so infra/ stays the only thing that changes
+      # the services, and each service goes back to the image IT last ran (`image` and
+      # `ro_image`). xero-mcp-ro with no earlier image of its own (its first deploy) stays on
+      # the new one: the old xero-mcp image predates read-only mode and would not start.
+      - name: Roll back to the previous images
         id: rollback
         # Also after a failed apply: it may have changed one service and not the other.
         if: ${{ failure() && steps.update.outcome != 'skipped' && steps.prev.outputs.image != '' }}
         env:
           PREV_IMAGE: ${{ steps.prev.outputs.image }}
-          RO_SERVICE_URL: ${{ steps.verify.outputs.ro_url }}
+          PREV_RO_IMAGE: ${{ steps.prev.outputs.ro_image }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
         run: |
-          echo "::warning::Rolling ${SERVICE_NAME} and ${RO_SERVICE_NAME} back to ${PREV_IMAGE}"
-          (cd infra && tofu plan -input=false -no-color -out=rollback.out -var "image=${PREV_IMAGE}" &&
+          set -o pipefail
+          shopt -s inherit_errexit
+          NEW_IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${IMAGE_NAME}@${DIGEST}"
+          RO_TARGET="${PREV_RO_IMAGE:-${NEW_IMAGE}}"
+          echo "::warning::Rolling ${SERVICE_NAME} back to ${PREV_IMAGE}"
+          if [ -n "${PREV_RO_IMAGE}" ]; then
+            echo "::warning::Rolling ${RO_SERVICE_NAME} back to ${PREV_RO_IMAGE}"
+          else
+            echo "::warning::${RO_SERVICE_NAME} has no earlier image of its own; skipping its rollback (it stays on ${NEW_IMAGE})."
+          fi
+          (cd infra && tofu plan -input=false -no-color -out=rollback.out \
+              -var "image=${PREV_IMAGE}" -var "ro_image=${RO_TARGET}" &&
             tofu show -json rollback.out > rollback.json &&
             node ../.github/scripts/check-tofu-plan.mjs rollback.json &&
             tofu apply -input=false -no-color rollback.out)
-          SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" \
-            --project="${GCP_PROJECT}" \
-            --region="${GCP_REGION}" \
-            --format=json | jq -r '((.spec.template.spec.containers[0].env // []) | map(select(.name == "PUBLIC_URL")) | .[0].value) // .status.url')
+          public_url() {
+            gcloud run services describe "$1" --project="${GCP_PROJECT}" --region="${GCP_REGION}" --format=json |
+              jq -r '((.spec.template.spec.containers[0].env // []) | map(select(.name == "PUBLIC_URL")) | .[0].value) // .status.url'
+          }
+          SERVICE_URL=$(public_url "${SERVICE_NAME}")
+          RO_SERVICE_URL=$(public_url "${RO_SERVICE_NAME}")
+          FAILED=""
           if ! node scripts/smoke-deploy.mjs "${SERVICE_URL}"; then
-            echo "::error::Rolled back to ${PREV_IMAGE}, but the smoke test still fails. Manual attention needed."
-            exit 1
+            echo "::error::Rolled ${SERVICE_NAME} back to ${PREV_IMAGE}, but its smoke test still fails. Manual attention needed."
+            FAILED=1
           fi
-          # The previous image may predate read-only mode; only a failure there that the
-          # rollback image can't explain needs attention, so it warns rather than fails.
-          if [ -n "${RO_SERVICE_URL}" ] && ! SMOKE_EXPECT_READ_ONLY=1 node scripts/smoke-deploy.mjs "${RO_SERVICE_URL}"; then
-            echo "::warning::${RO_SERVICE_NAME} does not pass its smoke on ${PREV_IMAGE}."
+          if ! SMOKE_EXPECT_READ_ONLY=1 node scripts/smoke-deploy.mjs "${RO_SERVICE_URL}"; then
+            if [ -n "${PREV_RO_IMAGE}" ]; then
+              echo "::error::Rolled ${RO_SERVICE_NAME} back to ${PREV_RO_IMAGE}, but its smoke test still fails. Manual attention needed."
+            else
+              echo "::error::${RO_SERVICE_NAME} fails its smoke on ${NEW_IMAGE} and has no earlier image to go back to. Manual attention needed."
+            fi
+            FAILED=1
           fi
-          echo "::error::Deploy failed its checks and was rolled back to ${PREV_IMAGE}."
+          [ -z "${FAILED}" ] || exit 1
+          echo "::error::Deploy failed its checks and was rolled back."
 
       - name: Rollout summary
         if: always()
@@ -358,6 +385,7 @@ jobs:
           SMOKE: ${{ steps.smoke.outcome }}
           ROLLBACK: ${{ steps.rollback.outcome }}
           PREV_IMAGE: ${{ steps.prev.outputs.image }}
+          PREV_RO_IMAGE: ${{ steps.prev.outputs.ro_image }}
         run: |
           {
             echo "## Rollout"
@@ -366,7 +394,7 @@ jobs:
             echo "- **Image:** \`${IMAGE}\`"
             echo "- **Smoke test:** ${SMOKE}"
             if [ "${ROLLBACK}" != "skipped" ]; then
-              echo "- **Rolled back to:** \`${PREV_IMAGE}\` (${ROLLBACK})"
+              echo "- **Rolled back (${ROLLBACK}):** \`${SERVICE_NAME}\` to \`${PREV_IMAGE}\`, \`${RO_SERVICE_NAME}\` to \`${PREV_RO_IMAGE:-the new image (no earlier image of its own)}\`"
             fi
             echo "- **Status:** ${JOB_STATUS}"
           } >> "$GITHUB_STEP_SUMMARY"

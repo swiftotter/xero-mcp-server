@@ -93,8 +93,15 @@ jobs:
         run: |
           # Without pipefail a failed plan piped through tee would pass.
           set -o pipefail
+          shopt -s inherit_errexit
+          REGISTRY=us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server
           IMAGE=$(gcloud run services describe xero-mcp --region us-central1 --format='value(spec.template.spec.containers[0].image)')
-          tofu plan -input=false -lock=false -no-color -out=plan.out -var "image=${IMAGE}" | tee plan.txt
+          # xero-mcp-ro's own image when it runs one from the registry, so the plan shows no image
+          # change for it; before its first deploy it runs a placeholder and takes IMAGE.
+          RO_IMAGE=$(gcloud run services describe xero-mcp-ro --region us-central1 --format='value(spec.template.spec.containers[0].image)')
+          [[ "${RO_IMAGE}" == "${REGISTRY}"[:@]* ]] || RO_IMAGE=""
+          tofu plan -input=false -lock=false -no-color -out=plan.out \
+            -var "image=${IMAGE}" -var "ro_image=${RO_IMAGE}" | tee plan.txt
       - name: Plan guard
         id: guard
         run: |

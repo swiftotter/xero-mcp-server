@@ -34,6 +34,7 @@
 //      with READ_ONLY=true, or with the revocation check switched off on Cloud Run.
 
 import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -51,6 +52,10 @@ import {
   startHarness,
 } from "./fixtures/oauth-harness.mjs";
 import { runSmoke } from "./smoke-deploy.mjs";
+
+// Signing keys for the end-to-end runs: made per run, so nothing key-shaped is committed.
+const RO_TEST_KEY = randomBytes(32).toString("hex");
+const FULL_TEST_KEY = randomBytes(32).toString("hex");
 
 // The tool modules import the Xero client, which throws at import unless these
 // are set. Nothing here calls Xero.
@@ -274,7 +279,7 @@ function boot(env, port) {
 {
   const port = 18500 + Math.floor(Math.random() * 400);
   const base = `http://127.0.0.1:${port}`;
-  const signingKey = "verify-ro-signing-key-0123456789"; // gitleaks:allow (test fixture, not a credential)
+  const signingKey = RO_TEST_KEY;
   const s = boot(
     {
       READ_ONLY: "1",
@@ -330,9 +335,9 @@ function boot(env, port) {
 
 {
   const cases = [
-    ["10. read-only refuses to start holding MCP_JWT_SECRET", { READ_ONLY: "1", MCP_RO_JWT_SECRET: "verify-ro-signing-key-0123456789", MCP_JWT_SECRET: "full-key-0123456789abcdef" }], // gitleaks:allow (test fixtures, not credentials)
-    ["10. READ_ONLY=true refuses to start", { READ_ONLY: "true", MCP_JWT_SECRET: "full-key-0123456789abcdef" }],
-    ["10. the revocation check can't be switched off on Cloud Run", { MCP_JWT_SECRET: "full-key-0123456789abcdef", MCP_REVOCATION_CHECK: "disabled-for-local-testing", K_SERVICE: "xero-mcp" }],
+    ["10. read-only refuses to start holding MCP_JWT_SECRET", { READ_ONLY: "1", MCP_RO_JWT_SECRET: RO_TEST_KEY, MCP_JWT_SECRET: FULL_TEST_KEY }],
+    ["10. READ_ONLY=true refuses to start", { READ_ONLY: "true", MCP_JWT_SECRET: FULL_TEST_KEY }],
+    ["10. the revocation check can't be switched off on Cloud Run", { MCP_JWT_SECRET: FULL_TEST_KEY, MCP_REVOCATION_CHECK: "disabled-for-local-testing", K_SERVICE: "xero-mcp" }],
     ["10. read-only needs its own signing key", { READ_ONLY: "1" }],
   ];
   for (const [label, env] of cases) {

@@ -1,78 +1,68 @@
 #!/usr/bin/env node
-// Verifies .github/scripts/check-tofu-plan.mjs, the guard CI runs on every infra/ plan before
-// it is applied. Offline: feeds it hand-written plan changes.
+// Verifies .github/scripts/check-tofu-plan.mjs, the guard CI runs on infra/ before every plan
+// and apply. Offline: feeds it hand-written plan changes and source snippets.
 //
-// Pass criteria: the grants infra/ makes pass (including the replaced project-id binding and
-// adopted no-op resources); every way of widening access is refused: an unconditional or
-// "||" or foreign-prefix Secret Manager grant, a grant to anyone but the runners, a role
-// infra/ doesn't grant, authoritative IAM, IAM on an account, a custom role, a key, a Cloud
-// Run service running as another account, and Cloud Run IAM other than public invoke. Each
-// runner is held to its own prefixes, secrets and service, so the read-only/full separation
-// can't be undone by swapping accounts. Deletes are allowed.
+// Pass criteria: rolling the two services and the four secrets' metadata passes, as do no-ops
+// and forgetting the IAM resources this PR moved to scripts/bootstrap-ci.sh. Any IAM change at
+// all is refused (create, update or delete, project, secret, service or account IAM, bindings,
+// policies, custom roles, keys, accounts), as are deletes and replacements of anything, a
+// service running as the other runner or the default account, a service infra/ doesn't run,
+// turning off the invoker IAM check, and a secret outside the four.
 //
-// The source guard (run before init) passes the real infra/ and refuses data, module,
-// ephemeral and foreign provider blocks (quoted or bare labels), file-reading functions,
-// nonsensitive(), non-.tf files, and a lock file naming another provider; comments don't trip it.
+// The source guard (run before init) passes the real infra/ and refuses any IAM or account
+// resource, data, module, ephemeral and foreign provider blocks (quoted or bare labels),
+// file-reading functions, nonsensitive(), non-.tf files, and a lock file naming another
+// provider; comments don't trip it.
 
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkPlan, checkSource, checkTfSource } from "../.github/scripts/check-tofu-plan.mjs";
 
-const RUNNER = "serviceAccount:xero-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com";
-const RO_RUNNER = "serviceAccount:xero-ro-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com";
+const RUNNER = "xero-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com";
+const RO_RUNNER = "xero-ro-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com";
 const P = "projects/1074937591843/secrets";
 
 const change = (type, after, actions = ["create"], address = `${type}.x`) => ({ address, type, change: { actions, after } });
+const service = (name, sa, actions = ["update"], extra = {}) =>
+  change("google_cloud_run_v2_service", { name, template: [{ service_account: sa }], ...extra }, actions);
 const projectIam = (role, member, expression, actions) =>
-  change("google_project_iam_member", { role, member, condition: expression ? [{ expression, title: "t" }] : [] }, actions);
+  change("google_project_iam_member", { role, member: `serviceAccount:${member}`, condition: expression ? [{ expression, title: "t" }] : [] }, actions);
 
 const allowed = [
-  ["refresh-token admin, project number", projectIam("roles/secretmanager.admin", RUNNER, `resource.name.startsWith("${P}/xero-refresh-token-")`)],
-  ["replacing the project-id binding", projectIam("roles/secretmanager.admin", RUNNER, `resource.name.startsWith("${P}/xero-refresh-token-")`, ["delete", "create"])],
-  ["revocation reader with an exclusion", projectIam("roles/secretmanager.secretAccessor", RUNNER, `resource.name.startsWith("${P}/mcp-revoke-xero-") && !resource.name.startsWith("${P}/mcp-revoke-xero-ro-")`)],
-  ["read-only refresh-token admin", projectIam("roles/secretmanager.admin", RO_RUNNER, `resource.name.startsWith("${P}/xero-ro-refresh-token-")`)],
-  ["secret creator role", projectIam("projects/internal-mcps-496022/roles/xeroMcpSecretCreator", RO_RUNNER)],
-  ["adopted unconditional admin, unchanged", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["no-op"])],
-  ["deleting the unconditional admin", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["delete"])],
-  ["read-only runner reads the Xero app id", change("google_secret_manager_secret_iam_member", { secret_id: "xero-app-id", role: "roles/secretmanager.secretAccessor", member: RO_RUNNER })],
-  ["read-only runner reads its own key (full path)", change("google_secret_manager_secret_iam_member", { secret_id: "projects/internal-mcps-496022/secrets/xero-ro-mcp-jwt-secret", role: "roles/secretmanager.secretAccessor", member: RO_RUNNER })],
-  ["full runner reads mcp-jwt-secret", change("google_secret_manager_secret_iam_member", { secret_id: "mcp-jwt-secret", role: "roles/secretmanager.secretAccessor", member: RUNNER })],
-  ["public invoker", change("google_cloud_run_v2_service_iam_member", { name: "projects/internal-mcps-496022/locations/us-central1/services/xero-mcp", role: "roles/run.invoker", member: "allUsers" })],
-  ["read-only service as its runner", change("google_cloud_run_v2_service", { name: "xero-mcp-ro", template: [{ service_account: "xero-ro-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com" }] }, ["update"])],
-  ["full service as its runner", change("google_cloud_run_v2_service", { name: "xero-mcp", template: [{ service_account: "xero-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com" }] }, ["update"])],
-  ["read-only revocation reader", projectIam("roles/secretmanager.secretAccessor", RO_RUNNER, `resource.name.startsWith("${P}/mcp-revoke-xero-ro-")`)],
-  ["secret shell", change("google_secret_manager_secret", { secret_id: "x" })],
+  ["xero-mcp rolled, as its runner", service("xero-mcp", RUNNER)],
+  ["xero-mcp-ro rolled, as its runner (full path name)", service("projects/internal-mcps-496022/locations/us-central1/services/xero-mcp-ro", RO_RUNNER)],
+  ["xero-mcp-ro adopted with an update", service("xero-mcp-ro", RO_RUNNER, ["update"])],
+  ["a named secret's metadata", change("google_secret_manager_secret", { secret_id: "xero-ro-mcp-jwt-secret" }, ["update"])],
+  ["an IAM resource left alone", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["no-op"])],
+  ["an IAM resource forgotten (removed, destroy = false)", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["forget"])],
+  ["a runner account forgotten", change("google_service_account", { account_id: "xero-mcp-runner" }, ["forget"])],
 ];
 
 const refused = [
-  ["unconditional Secret Manager admin", projectIam("roles/secretmanager.admin", RUNNER)],
-  ["unconditional accessor", projectIam("roles/secretmanager.secretAccessor", RO_RUNNER)],
-  ["condition with ||", projectIam("roles/secretmanager.admin", RUNNER, `resource.name.startsWith("${P}/xero-refresh-token-") || true`)],
-  ["condition on another MCP's secrets", projectIam("roles/secretmanager.secretAccessor", RUNNER, `resource.name.startsWith("${P}/tempo-mcp-jwt-secret")`)],
-  ["condition with a project id (matches nothing, or worse later)", projectIam("roles/secretmanager.admin", RUNNER, `resource.name.startsWith("projects/internal-mcps-496022/secrets/xero-refresh-token-")`)],
-  ["condition that is only an exclusion", projectIam("roles/secretmanager.admin", RUNNER, `!resource.name.startsWith("${P}/mcp-revoke-xero-ro-")`)],
-  ["condition with another term", projectIam("roles/secretmanager.admin", RUNNER, `resource.name.startsWith("${P}/xero-refresh-token-") && request.time < timestamp("2099-01-01T00:00:00Z")`)],
-  ["grant to the deployer", projectIam("roles/secretmanager.admin", "serviceAccount:xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com", `resource.name.startsWith("${P}/xero-refresh-token-")`)],
-  ["a role infra/ doesn't grant", projectIam("roles/owner", RUNNER)],
+  ["a conditioned project grant (any IAM is out)", projectIam("roles/secretmanager.admin", RUNNER, `resource.name.startsWith("${P}/xero-refresh-token-")`)],
+  ["an unconditional Secret Manager admin", projectIam("roles/secretmanager.admin", RUNNER)],
+  ["updating a project grant", projectIam("roles/secretmanager.secretAccessor", RO_RUNNER, `resource.name.startsWith("${P}/mcp-revoke-xero-ro-")`, ["update"])],
+  ["deleting a project grant", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["delete"])],
+  ["secret IAM, even for a runner", change("google_secret_manager_secret_iam_member", { secret_id: "mcp-jwt-secret", role: "roles/secretmanager.secretAccessor", member: `serviceAccount:${RUNNER}` })],
+  ["the RO runner given the full signing key", change("google_secret_manager_secret_iam_member", { secret_id: "mcp-jwt-secret", role: "roles/secretmanager.secretAccessor", member: `serviceAccount:${RO_RUNNER}` })],
+  ["secret IAM policy", change("google_secret_manager_secret_iam_policy", {})],
+  ["public invoker on a service", change("google_cloud_run_v2_service_iam_member", { name: "xero-mcp", role: "roles/run.invoker", member: "allUsers" })],
   ["project IAM binding (authoritative)", change("google_project_iam_binding", { role: "roles/viewer", members: [RUNNER] })],
   ["project IAM policy", change("google_project_iam_policy", {})],
   ["IAM on an account", change("google_service_account_iam_member", { role: "roles/iam.serviceAccountTokenCreator", member: "user:x@example.com" })],
   ["a custom role", change("google_project_iam_custom_role", {}, ["update"])],
   ["an account key", change("google_service_account_key", {})],
-  ["secret access for someone else", change("google_secret_manager_secret_iam_member", { secret_id: "xero-app-id", role: "roles/secretmanager.secretAccessor", member: "user:x@example.com" })],
-  ["secret admin on a secret", change("google_secret_manager_secret_iam_member", { secret_id: "xero-app-id", role: "roles/secretmanager.admin", member: RUNNER })],
-  ["read-only runner given the full signing key", change("google_secret_manager_secret_iam_member", { secret_id: "mcp-jwt-secret", role: "roles/secretmanager.secretAccessor", member: RO_RUNNER })],
-  ["full runner given the read-only signing key", change("google_secret_manager_secret_iam_member", { secret_id: "xero-ro-mcp-jwt-secret", role: "roles/secretmanager.secretAccessor", member: RUNNER })],
-  ["a runner given another MCP's secret", change("google_secret_manager_secret_iam_member", { secret_id: "tempo-mcp-jwt-secret", role: "roles/secretmanager.secretAccessor", member: RUNNER })],
-  ["read-only runner on the full refresh tokens", projectIam("roles/secretmanager.admin", RO_RUNNER, `resource.name.startsWith("${P}/xero-refresh-token-")`)],
-  ["full runner on the read-only refresh tokens", projectIam("roles/secretmanager.admin", RUNNER, `resource.name.startsWith("${P}/xero-ro-refresh-token-")`)],
-  ["full revocation reader without the -ro- exclusion", projectIam("roles/secretmanager.secretAccessor", RUNNER, `resource.name.startsWith("${P}/mcp-revoke-xero-")`)],
-  ["Cloud Run admin", change("google_cloud_run_v2_service_iam_member", { name: "xero-mcp", role: "roles/run.admin", member: "allUsers" })],
-  ["invoker on another MCP's service", change("google_cloud_run_v2_service_iam_member", { name: "tempo-mcp", role: "roles/run.invoker", member: "allUsers" })],
-  ["service running as the default compute account", change("google_cloud_run_v2_service", { name: "xero-mcp", template: [{ service_account: "" }] }, ["update"])],
-  ["read-only service running as the full runner", change("google_cloud_run_v2_service", { name: "xero-mcp-ro", template: [{ service_account: "xero-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com" }] }, ["update"])],
-  ["a service infra/ doesn't run", change("google_cloud_run_v2_service", { name: "tempo-mcp", template: [{ service_account: "xero-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com" }] })],
+  ["creating an account", change("google_service_account", { account_id: "x" })],
+  ["deleting a service", service("xero-mcp", RUNNER, ["delete"])],
+  ["replacing a service", service("xero-mcp", RUNNER, ["delete", "create"])],
+  ["deleting a secret", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret" }, ["delete"])],
+  ["xero-mcp-ro running as the full runner", service("xero-mcp-ro", RUNNER)],
+  ["xero-mcp running as the RO runner", service("xero-mcp", RO_RUNNER)],
+  ["a service on the default compute account", service("xero-mcp", "")],
+  ["a service infra/ doesn't run", service("tempo-mcp", RUNNER, ["create"])],
+  ["turning off the invoker IAM check", service("xero-mcp", RUNNER, ["update"], { invoker_iam_disabled: true })],
+  ["a secret outside the four", change("google_secret_manager_secret", { secret_id: "tempo-mcp-jwt-secret" })],
 ];
 
 let failures = 0;
@@ -92,9 +82,16 @@ for (const [label, rc] of refused) {
 const sourceAllowed = [
   ["the google provider block", 'provider "google" {\n  project = var.project_id\n}\n'],
   ["comments mentioning data, file() and modules", '# data "google_client_config" "x" {}\n// file("/proc/self/environ")\n/* module "m" {} */\nlocals { a = 1 }\n'],
-  ["a string mentioning data and module", 'resource "google_service_account" "a" {\n  description = "data module"\n}\n'],
+  ["a service and a secret", 'resource "google_cloud_run_v2_service" "s" {}\nresource "google_secret_manager_secret" "x" {}\n'],
+  ["a string mentioning data and module", 'resource "google_secret_manager_secret" "a" {\n  secret_id = "data module"\n}\n'],
+  ["removed blocks for IAM", 'removed {\n  from = google_project_iam_member.r\n  lifecycle {\n    destroy = false\n  }\n}\n'],
 ];
 const sourceRefused = [
+  ["a project IAM member", 'resource "google_project_iam_member" "r" {\n  role = "roles/owner"\n}\n'],
+  ["a secret IAM member (bare labels)", 'resource google_secret_manager_secret_iam_member r {\n}\n'],
+  ["a Cloud Run invoker grant", 'resource "google_cloud_run_v2_service_iam_member" "p" {}\n'],
+  ["a service account", 'resource "google_service_account" "a" {}\n'],
+  ["a custom role", 'resource "google_project_iam_custom_role" "c" {}\n'],
   ["a data source (quoted labels)", 'data "google_client_config" "me" {}\n'],
   ["a data source (bare labels)", 'data google_client_config me {}\n'],
   ["a data source inside a check block", 'check "c" {\n  data "google_client_config" "me" {}\n}\n'],

@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
-# One-time setup of what xero-mcp's pipeline must not be able to change about itself: the CI
-# accounts and how GitHub signs in as them, the tofu state bucket, the custom roles, which
-# accounts may act as which, and the shells infra/ adopts. Everything else (both Cloud Run
-# services, the runners' grants, the secrets' metadata) is in infra/ and CI applies it.
+# Every piece of IAM for xero-mcp, and the rest of what its pipeline must not be able to change
+# about itself. Zero trust for CI: the pipeline can't change IAM at all, so everything that
+# decides who can do what lives here, in a script a person reviews and runs:
+#   - the CI accounts, how GitHub signs in as them, and what each may touch;
+#   - the runner accounts and every grant they hold: the named secrets they read, their
+#     per-user secret prefixes (conditioned on the project NUMBER), creating secrets;
+#   - who may invoke the two services, and who may act as the runners;
+#   - the custom roles, the tofu state bucket, and the shells infra/ adopts.
+# infra/ (applied by CI) holds only the two Cloud Run services and the four named secrets'
+# metadata, and the plan guard refuses any IAM resource there.
 #
 # Prints every command by default. Run it as a person with IAM admin on the project:
 #   scripts/bootstrap-ci.sh --execute            set up, or bring back to what this file says
@@ -136,20 +142,17 @@ run gcloud iam service-accounts add-iam-policy-binding "$DEPLOYER_SA" --project=
 for sa in "$RUNNER_SA" "$RO_RUNNER_SA"; do
   run gcloud iam service-accounts add-iam-policy-binding "$sa" --project="$PROJECT" \
     --role=roles/iam.serviceAccountUser --member="serviceAccount:${DEPLOYER_SA}"
-  # Read the account, so tofu can adopt it and show drift. Not change it.
-  run gcloud iam service-accounts add-iam-policy-binding "$sa" --project="$PROJECT" \
-    --role=roles/iam.serviceAccountViewer --member="serviceAccount:${DEPLOYER_SA}"
 done
 
 # 5. Custom roles. Created, then updated, so a change to a permission list reaches the live role.
-#    Defined here, never by CI: the deployer may GRANT xeroMcpSecretCreator, so if it could
-#    also edit the role it could put any permission in it.
+#    None holds an IAM permission (no setIamPolicy, no getIamPolicy).
 #    - secret creator (both runners): create a secret, nothing else. Create is checked against
 #      the project, not the new secret's name, so it can't be conditioned; creating a secret
 #      grants no access to it or any other.
-#    - secret metadata admin (deployer, conditioned on xero's four named secrets): read and
-#      update their settings and IAM. Never a value.
-#    - secret metadata viewer (plan account, same condition): read their settings and IAM.
+#    - service deployer (deployer, on the two services only): read and update a service, so a
+#      deploy can roll it. Not run.admin, which would let it change who may invoke it.
+#    - secret metadata editor (deployer) and viewer (plan account), both conditioned on xero's
+#      four named secrets: their settings only. Never a value, never their IAM.
 role() { # id, title, description, permissions
   run gcloud iam roles create "$1" --project="$PROJECT" --title="$2" --description="$3" --permissions="$4" --stage=GA
   run gcloud iam roles update "$1" --project="$PROJECT" --permissions="$4" --stage=GA --quiet
@@ -157,12 +160,15 @@ role() { # id, title, description, permissions
 role xeroMcpSecretCreator "Xero MCP secret creator" \
   "Create Secret Manager secrets. No access to any value, no IAM, no delete." \
   secretmanager.secrets.create
-role xeroMcpSecretMetadataAdmin "Xero MCP secret metadata admin" \
-  "Read and update xero-mcp secrets' settings and IAM. No access to values." \
-  secretmanager.secrets.get,secretmanager.secrets.update,secretmanager.secrets.getIamPolicy,secretmanager.secrets.setIamPolicy,secretmanager.versions.list,secretmanager.versions.get,secretmanager.locations.get,secretmanager.locations.list
+role xeroMcpServiceDeployer "Xero MCP service deployer" \
+  "Read and roll a xero-mcp Cloud Run service. No IAM, no create, no delete." \
+  run.services.get,run.services.update
+role xeroMcpSecretMetadataEditor "Xero MCP secret metadata editor" \
+  "Read and update xero-mcp secrets' settings. No values, no IAM." \
+  secretmanager.secrets.get,secretmanager.secrets.update
 role xeroMcpSecretMetadataViewer "Xero MCP secret metadata viewer" \
-  "Read xero-mcp secrets' settings and IAM. No access to values." \
-  secretmanager.secrets.get,secretmanager.secrets.getIamPolicy
+  "Read xero-mcp secrets' settings. No values, no IAM." \
+  secretmanager.secrets.get
 
 # 6. The read-only service's signing key: generated once and piped into Secret Manager, never
 #    printed, never on a command line or in a file. Then the service shell infra/ adopts: a
@@ -185,86 +191,127 @@ else
     --no-allow-unauthenticated --max-instances=1
 fi
 
-# 7. What the deployer needs to apply infra/, and no more.
-#    - the two services: change them and their IAM (run.admin on each, not the project);
-#    - Run Viewer project-wide, so tofu can follow its own deploy operations;
-#    - push to this service's registry only;
-#    - read and write this service's tofu state;
-#    - the four named secrets' settings and IAM (never a value);
-#    - project IAM, but only for the three roles infra/ grants the runners. Google's own
-#      condition refuses any other role, so the pipeline can't grant Owner or anything else.
-#      Within those roles .github/scripts/check-tofu-plan.mjs refuses, before every apply, a
-#      grant without a per-user-prefix condition or to anyone but the runners.
+# 7. The runners' grants. Each reads its own named secrets and administers only its own
+#    per-user secrets; neither can reach another MCP's. Conditions use the project NUMBER:
+#    Secret Manager evaluates resource.name as projects/<number>/secrets/..., so the project-id
+#    condition the retired scripts/deploy-shared.sh wrote matched nothing.
+cond=$(mktemp)
+trap 'rm -f "$cond"' EXIT
+write_cond() { # title, description, expression; shown, so a dry run says what it grants
+  printf 'title: %s\ndescription: %s\nexpression: %s\n' "$1" "$2" "$3" >"$cond"
+  printf '  (condition %s: %s)\n' "$1" "$3"
+}
+grant_prefix() { # account, role, title, description, expression
+  write_cond "$3" "$4" "$5"
+  run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:$1" \
+    --role="$2" --condition-from-file="$cond"
+}
+#    a. The named secrets. The read-only runner never reads mcp-jwt-secret: with it, it could
+#       mint full-service tokens.
+for s in xero-app-id xero-app-secret mcp-jwt-secret; do
+  run gcloud secrets add-iam-policy-binding "$s" --project="$PROJECT" \
+    --member="serviceAccount:${RUNNER_SA}" --role=roles/secretmanager.secretAccessor
+done
+for s in xero-app-id xero-app-secret "$RO_JWT_SECRET"; do
+  run gcloud secrets add-iam-policy-binding "$s" --project="$PROJECT" \
+    --member="serviceAccount:${RO_RUNNER_SA}" --role=roles/secretmanager.secretAccessor
+done
+#    b. Per-user secrets, by name prefix.
+grant_prefix "$RUNNER_SA" roles/secretmanager.admin xero-refresh-token-by-number \
+  "Admin on xero-mcp's per-user refresh-token secrets only" \
+  "resource.name.startsWith(\"${SECRETS}/xero-refresh-token-\")"
+grant_prefix "$RUNNER_SA" roles/secretmanager.secretAccessor mcp-revoke-xero-only \
+  "Read xero-mcp's per-user revocation secrets (not the read-only service's)" \
+  "resource.name.startsWith(\"${SECRETS}/mcp-revoke-xero-\") && !resource.name.startsWith(\"${SECRETS}/mcp-revoke-xero-ro-\")"
+grant_prefix "$RO_RUNNER_SA" roles/secretmanager.admin xero-ro-refresh-token-only \
+  "Admin on xero-mcp-ro's per-user refresh-token secrets only" \
+  "resource.name.startsWith(\"${SECRETS}/xero-ro-refresh-token-\")"
+grant_prefix "$RO_RUNNER_SA" roles/secretmanager.secretAccessor mcp-revoke-xero-ro-only \
+  "Read xero-mcp-ro's per-user revocation secrets" \
+  "resource.name.startsWith(\"${SECRETS}/mcp-revoke-xero-ro-\")"
+for sa in "$RUNNER_SA" "$RO_RUNNER_SA"; do
+  run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${sa}" \
+    --role="projects/${PROJECT}/roles/xeroMcpSecretCreator" --condition=None
+done
+#    c. Then take away what the grants above replace, in this order so xero-mcp-runner is
+#       never without access to its users' secrets. IAM changes can take a few minutes to
+#       reach every server; run this when a sign-in or refresh failing briefly is acceptable.
+#       - the project-id-conditioned binding from deploy-shared.sh (it matched nothing);
+#       - xero-mcp-runner's UNCONDITIONAL roles/secretmanager.admin, which reached every
+#         secret of every MCP in the project. deploy-shared.sh fell back to it when the
+#         conditional grant failed.
+write_cond xero-refresh-token-only "Restrict admin to per-user refresh-token secrets" \
+  "resource.name.startsWith(\"projects/${PROJECT}/secrets/xero-refresh-token-\")"
+remove gcloud projects remove-iam-policy-binding "$PROJECT" --member="serviceAccount:${RUNNER_SA}" \
+  --role=roles/secretmanager.admin --condition-from-file="$cond"
+remove gcloud projects remove-iam-policy-binding "$PROJECT" --member="serviceAccount:${RUNNER_SA}" \
+  --role=roles/secretmanager.admin --condition=None
+#    d. Anyone may invoke both services: each is an OAuth server, and /mcp checks its own
+#       tokens.
 for svc in "$SVC" "$RO_SVC"; do
   run gcloud run services add-iam-policy-binding "$svc" --project="$PROJECT" --region="$REGION" \
-    --member="serviceAccount:${DEPLOYER_SA}" --role=roles/run.admin
+    --member=allUsers --role=roles/run.invoker
+done
+
+# 8. What the CI accounts may touch. Neither holds any IAM permission: they can't grant, change
+#    or remove access, not even on the services and secrets they manage.
+#    Deployer:
+#    - roll the two services (xeroMcpServiceDeployer on each, not the project), as their
+#      runners (step 4);
+#    - Run Viewer project-wide, so tofu can follow its own deploy operations and the deploy
+#      can read revisions;
+#    - push to this service's registry only;
+#    - read and write this service's tofu state;
+#    - the four named secrets' settings (never a value, never their IAM).
+#    Plan account (any branch of this repo can sign in as it, so it reads only what a plan of
+#    infra/ refreshes; no project-wide Viewer, which would show every other MCP's settings):
+#    - the two services; the four named secrets' settings; this service's tofu state.
+NAMED_SECRETS="resource.name == \"${SECRETS}/xero-app-id\" || resource.name == \"${SECRETS}/xero-app-secret\" || resource.name == \"${SECRETS}/mcp-jwt-secret\" || resource.name == \"${SECRETS}/${RO_JWT_SECRET}\""
+for svc in "$SVC" "$RO_SVC"; do
+  run gcloud run services add-iam-policy-binding "$svc" --project="$PROJECT" --region="$REGION" \
+    --member="serviceAccount:${DEPLOYER_SA}" --role="projects/${PROJECT}/roles/xeroMcpServiceDeployer"
+  run gcloud run services add-iam-policy-binding "$svc" --project="$PROJECT" --region="$REGION" \
+    --member="serviceAccount:${PLAN_SA}" --role=roles/run.viewer
 done
 run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${DEPLOYER_SA}" --role=roles/run.viewer --condition=None
 run gcloud artifacts repositories add-iam-policy-binding "$REGISTRY" --project="$PROJECT" --location="$REGION" \
   --member="serviceAccount:${DEPLOYER_SA}" --role=roles/artifactregistry.writer
 run gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="serviceAccount:${DEPLOYER_SA}" --role=roles/storage.objectAdmin
-NAMED_SECRETS="resource.name == \"${SECRETS}/xero-app-id\" || resource.name == \"${SECRETS}/xero-app-secret\" || resource.name == \"${SECRETS}/mcp-jwt-secret\" || resource.name == \"${SECRETS}/${RO_JWT_SECRET}\""
-cond=$(mktemp)
-trap 'rm -f "$cond"' EXIT
-cat >"$cond" <<EOF
-title: xero-mcp-named-secrets
-description: Only xero-mcp's own four named secrets
-expression: ${NAMED_SECRETS}
-EOF
+run gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="serviceAccount:${PLAN_SA}" --role=roles/storage.objectViewer
+write_cond xero-mcp-named-secrets "Only xero-mcp's own four named secrets" "$NAMED_SECRETS"
 run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${DEPLOYER_SA}" \
-  --role="projects/${PROJECT}/roles/xeroMcpSecretMetadataAdmin" --condition-from-file="$cond"
-cat >"$cond" <<EOF
-title: xero-mcp-runner-roles-only
-description: The deployer may grant only the roles infra/ gives the xero-mcp runners
-expression: api.getAttribute('iam.googleapis.com/modifiedGrantsByRole', []).hasOnly(['roles/secretmanager.admin', 'roles/secretmanager.secretAccessor', 'projects/${PROJECT}/roles/xeroMcpSecretCreator'])
-EOF
-run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${DEPLOYER_SA}" \
-  --role=roles/resourcemanager.projectIamAdmin --condition-from-file="$cond"
-
-# 8. The plan account reads exactly what a plan of infra/ refreshes, and nothing else in this
-#    shared project: any branch of this repo can sign in as it, so it gets no project-wide
-#    Viewer (that would show every other MCP's Cloud Run settings and logs).
-#    - the two services and their IAM;
-#    - the two runner accounts;
-#    - the four named secrets' settings and IAM (never a value);
-#    - the project's IAM policy (Security Reviewer: policies only, for the runners' grants);
-#    - this service's tofu state.
-for svc in "$SVC" "$RO_SVC"; do
-  run gcloud run services add-iam-policy-binding "$svc" --project="$PROJECT" --region="$REGION" \
-    --member="serviceAccount:${PLAN_SA}" --role=roles/run.viewer
-done
-for sa in "$RUNNER_SA" "$RO_RUNNER_SA"; do
-  run gcloud iam service-accounts add-iam-policy-binding "$sa" --project="$PROJECT" \
-    --role=roles/iam.serviceAccountViewer --member="serviceAccount:${PLAN_SA}"
-done
-cat >"$cond" <<EOF
-title: xero-mcp-named-secrets
-description: Only xero-mcp's own four named secrets
-expression: ${NAMED_SECRETS}
-EOF
+  --role="projects/${PROJECT}/roles/xeroMcpSecretMetadataEditor" --condition-from-file="$cond"
 run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PLAN_SA}" \
   --role="projects/${PROJECT}/roles/xeroMcpSecretMetadataViewer" --condition-from-file="$cond"
-run gcloud projects add-iam-policy-binding "$PROJECT" --member="serviceAccount:${PLAN_SA}" --role=roles/iam.securityReviewer --condition=None
-run gcloud storage buckets add-iam-policy-binding "gs://${STATE_BUCKET}" --member="serviceAccount:${PLAN_SA}" --role=roles/storage.objectViewer
 
 # 9. --finish: the deployer's access from before infra/, and its JSON keys. Project-wide Run
-#    Admin, Artifact Registry Writer, Cloud Build Editor and Service Account User let a xero
-#    deploy change any MCP in the project or act as any account; the keys let anyone holding
-#    them do that from anywhere. The old deploy workflow needed them, so remove them only after
-#    the first green deploy through infra/.
+#    Admin (which includes changing who may invoke any service), Artifact Registry Writer,
+#    Cloud Build Editor and Service Account User let a xero deploy change any MCP in the
+#    project or act as any account; the keys let anyone holding them do that from anywhere.
+#    The old deploy workflow needed them; the new one doesn't. Until this runs, the deployer
+#    can still change IAM through them, so run it as soon as the first deploy through infra/ is
+#    green.
 if $FINISH; then
   for r in roles/run.admin roles/artifactregistry.writer roles/cloudbuild.builds.editor roles/iam.serviceAccountUser roles/logging.viewer; do
     remove gcloud projects remove-iam-policy-binding "$PROJECT" --member="serviceAccount:${DEPLOYER_SA}" --role="$r" --condition=None
   done
   if $EXECUTE; then
-    for key in $(gcloud iam service-accounts keys list --iam-account="$DEPLOYER_SA" --managed-by=user --format='value(name.basename())'); do
+    # Listed first, so a failed listing stops the script (set -e) instead of looking like
+    # "no keys". A for loop over $(...) would hide it.
+    keys=$(gcloud iam service-accounts keys list --iam-account="$DEPLOYER_SA" --managed-by=user --format='value(name.basename())')
+    for key in $keys; do
       remove gcloud iam service-accounts keys delete "$key" --iam-account="$DEPLOYER_SA" --quiet
     done
+    left=$(gcloud iam service-accounts keys list --iam-account="$DEPLOYER_SA" --managed-by=user --format='value(name.basename())')
+    if [ -n "$left" ]; then
+      echo "Keys of ${DEPLOYER_SA} still exist after deletion: ${left}" >&2
+      exit 1
+    fi
   else
     echo "+ (each user-managed key of ${DEPLOYER_SA}) gcloud iam service-accounts keys delete <key> --iam-account=${DEPLOYER_SA}"
   fi
-  echo "+ gh secret delete GCP_SA_KEY --repo ${REPO}"
-  $EXECUTE && { gh secret delete GCP_SA_KEY --repo "$REPO" 2>/dev/null || echo "  (already gone)"; }
+  # Only "not found" counts as already gone; any other error (auth, permissions) stops.
+  remove gh secret delete GCP_SA_KEY --repo "$REPO"
 else
   echo "(--finish not given: the deploy account keeps its old access and keys until the first deploy through infra/ succeeds)"
 fi

@@ -45,7 +45,9 @@ import { join, resolve, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import jwt from "jsonwebtoken";
 
+import { randomBytes } from "node:crypto";
 import {
+  HARNESS_JWT_SECRET,
   LOOPBACK_REDIRECT,
   RevocationChecker,
   authorizeUrl,
@@ -70,7 +72,7 @@ const { deriveConsentKey, readConsentCookie } = await distImport("consent.js");
 
 const c = checklist();
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const SECRET = "harness-jwt-secret-0123456789"; // gitleaks:allow (test fixture, not a credential)
+const SECRET = HARNESS_JWT_SECRET;
 
 function sign(payload, opts = {}) {
   return jwt.sign(payload, SECRET, {
@@ -175,8 +177,8 @@ async function refresh(base, clientId, refreshToken) {
     const tampered = value.slice(0, -2) + (value.endsWith("A") ? "BB" : "AA");
     const tamperedAuth = await req(authorizeUrl(h.base, clientId, challenge), { headers: { Cookie: `__Host-xero-mcp-consent=${encodeURIComponent(tampered)}` } });
     c.assert(tamperedAuth.status === 200, "3. a tampered consent cookie is ignored", `${tamperedAuth.status}`);
-    const ownKey = deriveConsentKey("harness-jwt-secret-0123456789");
-    const otherKey = deriveConsentKey("a-different-signing-secret-xyz");
+    const ownKey = deriveConsentKey(HARNESS_JWT_SECRET);
+    const otherKey = deriveConsentKey(randomBytes(32).toString("hex"));
     const t = Math.floor(Date.now() / 1000);
     c.assert(readConsentCookie(ownKey, value, t).length === 1 && readConsentCookie(otherKey, value, t).length === 0, "3. a consent cookie only verifies under the issuing service's key");
     c.assert(readConsentCookie(ownKey, value, t + 31 * 24 * 3600).length === 0, "3. a consent cookie expires after 30 days");

@@ -3,9 +3,7 @@ variable "project_id" {
   default = "internal-mcps-496022"
 }
 
-# Used in IAM conditions and public URLs. Secret Manager evaluates resource.name in the
-# projects/<NUMBER>/secrets/... form, so a condition written with the project id matches
-# nothing. Hard-coded so neither CI identity needs to read the project.
+# Used in the public URLs. Hard-coded so neither CI identity needs to read the project.
 variable "project_number" {
   type    = string
   default = "1074937591843"
@@ -22,6 +20,16 @@ variable "image" {
   validation {
     condition     = can(regex("^us-central1-docker\\.pkg\\.dev/internal-mcps-496022/xero-mcp/server(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$", var.image))
     error_message = "image must be from us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server, by tag or digest."
+  }
+}
+
+variable "ro_image" {
+  description = "xero-mcp-ro's own image, set only when deploy.yaml rolls back (each service to the image it last ran). Empty: the same image as xero-mcp."
+  type        = string
+  default     = ""
+  validation {
+    condition     = var.ro_image == "" || can(regex("^us-central1-docker\\.pkg\\.dev/internal-mcps-496022/xero-mcp/server(:[A-Za-z0-9._-]+|@sha256:[0-9a-f]{64})$", var.ro_image))
+    error_message = "ro_image must be empty or from us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server, by tag or digest."
   }
 }
 

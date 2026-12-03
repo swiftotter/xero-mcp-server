@@ -14,6 +14,9 @@ import { dirname, resolve } from "node:path";
 import { createHash, randomBytes } from "node:crypto";
 import express from "express";
 
+/** The harness's signing key: made per run, so nothing key-shaped is committed. */
+export const HARNESS_JWT_SECRET = randomBytes(32).toString("hex");
+
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DIST = resolve(__dirname, "..", "..", "dist");
 export const distImport = (rel) => import(pathToFileURL(resolve(DIST, rel)).href);
@@ -113,7 +116,7 @@ export async function startHarness(options = {}) {
     xeroClientId: "harness-app-id",
     xeroClientSecret: "harness-app-secret",
     callbackUrl: `${base}/callback`,
-    jwtSecret: options.jwtSecret ?? "harness-jwt-secret-0123456789",
+    jwtSecret: options.jwtSecret ?? HARNESS_JWT_SECRET,
     projectId: "harness-project",
     secretManager: sm,
     mode: options.mode ?? "full",

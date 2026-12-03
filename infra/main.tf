@@ -1,12 +1,13 @@
 # What CI applies for xero-mcp: both Cloud Run services (the full read/write xero-mcp and the
-# read-only xero-mcp-ro, one image), who can invoke them, their runner accounts, the secrets'
-# metadata (never values) and every grant the runners hold. Plan on every pull request
-# (.github/workflows/plan.yml), apply on merge to main (.github/workflows/deploy.yaml).
+# read-only xero-mcp-ro, one image) and the named secrets' metadata (never values, never IAM).
+# Plan on every pull request (.github/workflows/plan.yml), apply on merge to main
+# (.github/workflows/deploy.yaml).
 #
-# What CI can NOT do, by design, lives in scripts/bootstrap-ci.sh, run once by a person: create
-# accounts or custom roles, decide who may act as which account, or sign in as anything.
-# .github/scripts/check-tofu-plan.mjs refuses, before every apply, any plan that grants
-# something this file isn't meant to grant (README > Infrastructure).
+# What CI can NOT do, by design, lives in scripts/bootstrap-ci.sh, which a person reviews and
+# runs: every IAM grant (who can read which secret, invoke which service, act as which
+# account), the runner and CI accounts, custom roles and sign-in. The deploy account holds no
+# IAM permission at all, and .github/scripts/check-tofu-plan.mjs refuses any IAM resource here
+# before every plan and apply (README > Infrastructure).
 
 locals {
   service    = "xero-mcp"
@@ -17,8 +18,6 @@ locals {
 
   public_url    = "https://${local.service}-${var.project_number}.${var.region}.run.app"
   ro_public_url = "https://${local.ro_service}-${var.project_number}.${var.region}.run.app"
-
-  secrets_prefix = "projects/${var.project_number}/secrets"
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -31,7 +30,7 @@ resource "google_cloud_run_v2_service" "xero_mcp" {
   deletion_protection = true
 
   template {
-    service_account                  = google_service_account.runner.email
+    service_account                  = local.runner_sa
     timeout                          = "3600s"
     max_instance_request_concurrency = 80
 
@@ -87,8 +86,6 @@ resource "google_cloud_run_v2_service" "xero_mcp" {
     }
   }
 
-  depends_on = [google_secret_manager_secret_iam_member.runner_reads]
-
   lifecycle {
     prevent_destroy = true
     # Set by whichever tool last deployed (gcloud before this file existed).
@@ -108,7 +105,7 @@ resource "google_cloud_run_v2_service" "xero_mcp_ro" {
   deletion_protection = true
 
   template {
-    service_account                  = google_service_account.ro_runner.email
+    service_account                  = local.ro_runner_sa
     timeout                          = "3600s"
     max_instance_request_concurrency = 80
 
@@ -120,7 +117,9 @@ resource "google_cloud_run_v2_service" "xero_mcp_ro" {
     }
 
     containers {
-      image = var.image
+      # Its own image only on a rollback (deploy.yaml), so each service goes back to what it
+      # last ran; otherwise the same image as xero-mcp.
+      image = var.ro_image != "" ? var.ro_image : var.image
 
       ports {
         container_port = 8080
@@ -184,30 +183,14 @@ resource "google_cloud_run_v2_service" "xero_mcp_ro" {
     }
   }
 
-  depends_on = [
-    google_secret_manager_secret_iam_member.ro_runner_reads,
-    google_project_iam_member.ro_runner_refresh_tokens,
-    google_project_iam_member.ro_runner_revocations,
-    google_project_iam_member.ro_runner_secret_creator,
-  ]
-
   lifecycle {
     prevent_destroy = true
     ignore_changes  = [client, client_version]
   }
 }
 
-# Anyone may reach both services: each is an OAuth server, and /mcp checks its own tokens.
-resource "google_cloud_run_v2_service_iam_member" "public" {
-  for_each = {
-    full = google_cloud_run_v2_service.xero_mcp.name
-    ro   = google_cloud_run_v2_service.xero_mcp_ro.name
-  }
-  location = var.region
-  name     = each.value
-  role     = "roles/run.invoker"
-  member   = "allUsers"
-}
+# Anyone may reach both services (each is an OAuth server, and /mcp checks its own tokens).
+# That invoker grant is IAM, so scripts/bootstrap-ci.sh sets it, not this file.
 
 output "url" {
   value = local.public_url
