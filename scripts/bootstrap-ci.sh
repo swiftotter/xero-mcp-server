@@ -48,7 +48,7 @@ for arg in "$@"; do
 done
 
 if $EXECUTE; then
-  tools="gcloud jq openssl tofu"
+  tools="gcloud jq node openssl tofu"
   if $FINISH; then tools="$tools gh"; fi
   for tool in $tools; do
     command -v "$tool" >/dev/null || { echo "needs ${tool} on PATH" >&2; exit 1; }
@@ -146,12 +146,19 @@ for role in roles/storage.legacyBucketReader roles/storage.legacyObjectReader; d
   remove gcloud storage buckets remove-iam-policy-binding "gs://${STATE_BUCKET}" --member="projectViewer:${PROJECT}" --role="$role"
 done
 # Write the empty state once, as a person: the plan account is read-only, and tofu init would
-# otherwise try to create it on the first pull request.
+# otherwise try to create it on the first pull request. This init runs with YOUR credentials,
+# the most privileged in the flow, so infra/ passes the same source guard CI runs before every
+# init (no other provider, no state encryption key provider, no module, ...), and the lock file
+# is used as committed.
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 if $EXECUTE; then
-  (cd "$(dirname "$0")/../infra" && GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token) \
-    tofu init -input=false -backend-config="bucket=${STATE_BUCKET}" >/dev/null && echo "+ tofu state initialised")
+  node "${ROOT}/.github/scripts/check-tofu-plan.mjs" --source "${ROOT}/infra" ||
+    { echo "infra/ fails the source guard; not running tofu init with your credentials." >&2; exit 1; }
+  (cd "${ROOT}/infra" && GOOGLE_OAUTH_ACCESS_TOKEN=$(gcloud auth print-access-token) \
+    tofu init -input=false -lockfile=readonly -backend-config="bucket=${STATE_BUCKET}" >/dev/null && echo "+ tofu state initialised")
 else
-  echo "+ (cd infra && tofu init -backend-config=bucket=${STATE_BUCKET})"
+  echo "+ node .github/scripts/check-tofu-plan.mjs --source infra   # stop if it fails"
+  echo "+ (cd infra && tofu init -lockfile=readonly -backend-config=bucket=${STATE_BUCKET})"
 fi
 
 # 3. Accounts. The deployer and the full runner exist; the plan account and the read-only
