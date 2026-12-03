@@ -108,6 +108,13 @@ type IssuedCode = {
 };
 
 /** A sign-in we refuse on purpose. Shown to the person in the browser as-is. */
+/** An email from Xero, safe to put in a text/plain page and a log line: one line, bounded. */
+function displayableEmail(email: unknown): string {
+  if (typeof email !== "string" || !email.trim()) return "(none reported)";
+  // eslint-disable-next-line no-control-regex
+  return email.trim().replace(/[\u0000-\u001f\u007f]/g, "").slice(0, 254);
+}
+
 export class SignInRefusedError extends Error {
   constructor(message: string) {
     super(message);
@@ -778,10 +785,27 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
     }
 
     if (this.mode === "ro" && !this.isAllowedReadOnlyUser(sub, userinfo)) {
-      // The id only, never the name or email (no PII in logs).
-      console.error("[oauth] read-only sign-in refused: not on the allowlist", { xero_userid: sub });
+      // Fails closed, and says exactly who was refused, on the page and in the log: that is
+      // how a new user is admitted. Their first Connect is refused, and an operator pins the
+      // xero_userid shown here in READ_ONLY_ALLOWED_XERO_USER_IDS by pull request. The email
+      // is printed as Xero reported it, so the operator can tell who the id belongs to; it is
+      // never trusted unless Xero says it is verified.
+      const email = displayableEmail(userinfo.email);
+      const verified = userinfo.email_verified === true ? "verified" : "not verified by Xero";
+      console.error("[oauth] read-only sign-in refused: not on the allowlist", {
+        xero_userid: sub,
+        email,
+        email_verified: userinfo.email_verified ?? null,
+      });
       throw new SignInRefusedError(
-        "Sign-in refused: this Xero user is not allowed to use the read-only service. Nothing was stored.",
+        [
+          "Sign-in refused: this Xero user is not allowed to use the read-only service. Nothing was stored.",
+          "",
+          `Xero user id: ${sub}`,
+          `Email: ${email} (${verified})`,
+          "",
+          "To allow this user, an operator adds the Xero user id above to ro_allowed_xero_user_ids in infra/variables.tf by pull request.",
+        ].join("\n"),
       );
     }
 
@@ -808,18 +832,21 @@ export class XeroChainedOAuthProvider implements OAuthServerProvider {
   }
 
   /**
-   * READ_ONLY_ALLOWED_XERO_USER_IDS, or READ_ONLY_ALLOWED_EMAILS matched against
-   * the email Xero's userinfo reports for the token we just received. An email
-   * Xero marks unverified never matches. Both lists empty: nobody.
+   * Fails closed. The primary gate is READ_ONLY_ALLOWED_XERO_USER_IDS: the
+   * xero_userid is assigned by Xero and can't be chosen by whoever signs in.
+   * READ_ONLY_ALLOWED_EMAILS matches only when Xero's userinfo says, as the
+   * boolean `true`, that the email is verified; a missing, false or string
+   * value never matches, because anyone can create a Xero login with any
+   * address. Both lists empty: nobody.
    */
   private isAllowedReadOnlyUser(
     sub: string,
     userinfo: { email?: string; email_verified?: boolean | string },
   ): boolean {
     if (this.allowedUserIds.has(sub)) return true;
+    if (userinfo.email_verified !== true) return false;
     const email = userinfo.email?.trim().toLowerCase();
     if (!email) return false;
-    if (userinfo.email_verified === false || userinfo.email_verified === "false") return false;
     return this.allowedEmails.has(email);
   }
 
@@ -944,8 +971,11 @@ export function createXeroCallbackRouter(
       res.redirect(redirect);
     } catch (e) {
       if (e instanceof SignInRefusedError) {
+        // text/plain + nosniff: the message can carry the email Xero reported, which the
+        // person signing in controls; it must never be rendered as HTML.
         res.setHeader("Cache-Control", "no-store");
-        res.status(403).type("text").send(e.message);
+        res.setHeader("X-Content-Type-Options", "nosniff");
+        res.status(403).type("text/plain; charset=utf-8").send(e.message);
         return;
       }
       const msg = (e as Error).message ?? "callback failed";

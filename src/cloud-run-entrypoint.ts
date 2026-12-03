@@ -19,8 +19,10 @@
  *   PORT                             — Cloud Run default 8080
  *   MCP_SERVER_ENTRYPOINT            — path to dist/index.js, defaults to /app/dist/index.js
  *   READ_ONLY                        — "1" runs the read-only service (src/server-mode.ts)
- *   READ_ONLY_ALLOWED_XERO_USER_IDS  — read-only: comma-separated Xero user ids allowed to sign in
- *   READ_ONLY_ALLOWED_EMAILS         — read-only: comma-separated emails allowed to sign in
+ *   READ_ONLY_ALLOWED_XERO_USER_IDS  — read-only: comma-separated Xero user ids allowed to sign
+ *                                      in. The primary gate: a refused sign-in shows the id to pin.
+ *   READ_ONLY_ALLOWED_EMAILS         — read-only: comma-separated emails allowed to sign in, only
+ *                                      when Xero reports email_verified as true
  *                                      (both empty: nobody can sign in)
  *   XERO_REFRESH_TOKEN_SECRET_PREFIX — overrides the per-user refresh-token secret prefix
  *   EXTRA_ALLOWED_REDIRECTS          — comma-separated OAuth redirect URIs allowed in addition
@@ -117,7 +119,9 @@ async function main(): Promise<void> {
   const allowedUserIds = listEnv("READ_ONLY_ALLOWED_XERO_USER_IDS");
   const allowedEmails = listEnv("READ_ONLY_ALLOWED_EMAILS");
   if (mode === "ro" && allowedUserIds.length === 0 && allowedEmails.length === 0) {
-    console.warn("[entrypoint] read-only mode with an empty allowlist: every sign-in will be refused");
+    console.warn(
+      "[entrypoint] read-only mode with an empty allowlist: every sign-in will be refused, and each refusal logs the xero_userid to pin",
+    );
   }
   if (mode === "full" && (allowedUserIds.length > 0 || allowedEmails.length > 0)) {
     console.warn("[entrypoint] READ_ONLY_ALLOWED_* is set but this is the full service; it is ignored");

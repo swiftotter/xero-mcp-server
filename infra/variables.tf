@@ -33,14 +33,25 @@ variable "ro_image" {
   }
 }
 
-# Who may sign in to the read-only service (xero-mcp-ro). Both empty refuses everyone.
-# The Managed Agents' Xero user; its Xero user id isn't known until it first signs in.
-variable "ro_allowed_emails" {
+# Who may sign in to the read-only service (xero-mcp-ro). Fails closed: both empty refuses
+# everyone, which is where it starts.
+#
+# The primary gate is the Xero user id, which Xero assigns and nobody signing in can choose.
+# To admit a user (ops-agents@swiftotter.com first): they Connect, the sign-in is refused, and
+# the refusal page and the [oauth] log line show their xero_userid and email. Check the email,
+# add the id here by pull request, and they Connect again.
+variable "ro_allowed_xero_user_ids" {
   type    = list(string)
-  default = ["ops-agents@swiftotter.com"]
+  default = []
+  validation {
+    condition     = alltrue([for id in var.ro_allowed_xero_user_ids : can(regex("^[A-Za-z0-9_.-]{1,128}$", id))])
+    error_message = "each entry must be a Xero user id (letters, digits, _ . and -)."
+  }
 }
 
-variable "ro_allowed_xero_user_ids" {
+# Emails match only when Xero's userinfo reports email_verified as true. Xero doesn't appear to
+# send that claim, so an email here admits nobody today; prefer ro_allowed_xero_user_ids.
+variable "ro_allowed_emails" {
   type    = list(string)
   default = []
 }

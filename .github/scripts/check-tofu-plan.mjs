@@ -20,7 +20,11 @@
 //     provider but google;
 //   - no function that reads the runner's files (file, templatefile, fileset, ...) and no
 //     nonsensitive(): the ways a configuration could print the job's credentials in a plan.
-// Comments are stripped first. This is a tripwire, not a parser: CODEOWNERS puts infra/ under
+// It fails closed rather than parse HCL: no heredocs (`<<`) and no block comments (`/*`, `*/`)
+// anywhere in infra/, because unquoted heredoc text can make a comment stripper drop real code.
+// Forbidden blocks and functions are looked for in the raw source as well as with # and //
+// comments stripped, so a quote inside an interpolation can't hide one behind a "#". A comment
+// that names a forbidden function trips it too; reword the comment. CODEOWNERS puts infra/ under
 // the security team's review as well.
 //
 // Plan rules, for every resource change:
@@ -109,17 +113,27 @@ export function stripComments(src) {
 
 /** Problems with one .tf file's source, as strings. */
 export function checkTfSource(name, src) {
-  const code = stripComments(src);
   const problems = [];
-  // A block starts a line: `data "x" "y" {` or `data x y {`, quoted or bare labels.
-  for (const m of code.matchAll(/^\s*(resource|data|module|ephemeral|provisioner|provider)\b\s*("?)([A-Za-z0-9_-]*)/gm)) {
-    if (m[1] === "provider" && m[3] === "google") continue;
-    if (m[1] === "resource" && ALLOWED_TYPES.has(m[3])) continue;
-    problems.push(`${name}: ${m[1]} ${m[3] || ""} block is not allowed in infra/`.replace("  ", " "));
+  // Fail closed on what a stripper can't follow without parsing HCL.
+  if (src.includes("<<")) problems.push(`${name}: heredocs (<<) are not allowed in infra/; use a quoted string`);
+  if (src.includes("/*") || src.includes("*/")) {
+    problems.push(`${name}: block comments (/* */) are not allowed in infra/; use #`);
   }
-  const fn = code.match(FILE_FUNCTIONS);
-  if (fn) problems.push(`${name}: ${fn[1]}() is not allowed in infra/`);
-  return problems;
+  const found = new Set();
+  // Both the raw source and the source with comments stripped: whichever view hides a match,
+  // the other still sees it.
+  for (const code of [src, stripComments(src)]) {
+    // A block starts a line: `data "x" "y" {` or `data x y {`, quoted or bare labels.
+    for (const m of code.matchAll(/^\s*(resource|data|module|ephemeral|provisioner|provider)\b\s*("?)([A-Za-z0-9_-]*)/gm)) {
+      if (m[1] === "provider" && m[3] === "google") continue;
+      if (m[1] === "resource" && ALLOWED_TYPES.has(m[3])) continue;
+      found.add(`${name}: ${m[1]} ${m[3] || ""} block is not allowed in infra/`.replace("  ", " "));
+    }
+    for (const m of code.matchAll(new RegExp(FILE_FUNCTIONS.source, "g"))) {
+      found.add(`${name}: ${m[1]}() is not allowed in infra/ (in code or a comment)`);
+    }
+  }
+  return [...problems, ...found];
 }
 
 /** Problems with infra/'s files and lock file, before anything runs them. */

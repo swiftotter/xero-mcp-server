@@ -15,9 +15,12 @@
 //      token response, or from the access token's scope claim when the response
 //      has none) and a grant whose scopes can't be read, with 403 and nothing
 //      stored or issued.
-//   5. The allowlist: a Xero user not listed is refused (403, nothing stored);
-//      a listed user id, or a listed email (case-insensitive) that Xero doesn't
-//      mark unverified, gets in; an empty allowlist refuses everyone.
+//   5. The allowlist fails closed: a Xero user not listed is refused (403,
+//      nothing stored), and the refusal page (text/plain, nosniff) and log line
+//      show the refused xero_userid and email so an operator can pin the id;
+//      a listed user id gets in; a listed email (case-insensitive) gets in only
+//      when Xero reports email_verified as the boolean true (missing, false or
+//      "true" are refused); an empty allowlist refuses everyone.
 //   6. An accepted sign-in stores the refresh token under xero-ro-refresh-token-
 //      and issues tokens carrying mode:"ro".
 //   Tools
@@ -160,6 +163,16 @@ async function attempt({ tokenResponse, userinfo, allowlist }) {
     userinfo: { xero_userid: "someone-else", email: "someone@example.com" },
   });
   c.assert(notListed.callback.status === 403 && /not allowed/.test(notListed.text), "5. a Xero user not on the allowlist is refused", `${notListed.callback.status} ${notListed.text}`);
+  c.assert(
+    /Xero user id: someone-else/.test(notListed.text) && /Email: someone@example\.com \(not verified by Xero\)/.test(notListed.text),
+    "5. the refusal page shows the refused xero_userid and email, so an operator can pin the id",
+    notListed.text,
+  );
+  c.assert(
+    /^text\/plain/.test(notListed.callback.headers.get("content-type") ?? "") && notListed.callback.headers.get("x-content-type-options") === "nosniff",
+    "5. ...as text/plain with nosniff (the email is the signer's own input)",
+    `${notListed.callback.headers.get("content-type")}`,
+  );
   c.assert(notListed.writes.length === 0 && !notListed.tokens, "5. ...before any token is stored or issued", JSON.stringify(notListed.writes));
 
   const byEmail = await attempt({
@@ -175,6 +188,28 @@ async function attempt({ tokenResponse, userinfo, allowlist }) {
     allowlist: { xeroUserIds: [], emails: ["ops-agents@swiftotter.com"] },
   });
   c.assert(unverified.callback.status === 403 && unverified.writes.length === 0, "5. a listed email Xero marks unverified is refused", `${unverified.callback.status}`);
+
+  const noClaim = await attempt({
+    tokenResponse: { scope: RO_SCOPE_STRING },
+    userinfo: { xero_userid: "ops-agent-id", email: "ops-agents@swiftotter.com" },
+    allowlist: { xeroUserIds: [], emails: ["ops-agents@swiftotter.com"] },
+  });
+  c.assert(noClaim.callback.status === 403 && noClaim.writes.length === 0, "5. a listed email with no email_verified claim is refused (fails closed)", `${noClaim.callback.status}`);
+  c.assert(/Xero user id: ops-agent-id/.test(noClaim.text), "5. ...and the page shows its xero_userid to pin", noClaim.text);
+
+  const stringClaim = await attempt({
+    tokenResponse: { scope: RO_SCOPE_STRING },
+    userinfo: { xero_userid: "ops-agent-id", email: "ops-agents@swiftotter.com", email_verified: "true" },
+    allowlist: { xeroUserIds: [], emails: ["ops-agents@swiftotter.com"] },
+  });
+  c.assert(stringClaim.callback.status === 403 && stringClaim.writes.length === 0, "5. email_verified as the string \"true\" is refused (only the boolean counts)", `${stringClaim.callback.status}`);
+
+  const pinned = await attempt({
+    tokenResponse: { scope: RO_SCOPE_STRING },
+    userinfo: { xero_userid: "ops-agent-id", email: "ops-agents@swiftotter.com" },
+    allowlist: { xeroUserIds: ["ops-agent-id"], emails: [] },
+  });
+  c.assert(pinned.callback.status === 302 && pinned.tokens?.access_token, "5. once its xero_userid is pinned, the same user gets in with no email claim", `${pinned.callback.status} ${pinned.text}`);
 
   const empty = await attempt({ tokenResponse: { scope: RO_SCOPE_STRING }, allowlist: { xeroUserIds: [], emails: [] } });
   c.assert(empty.callback.status === 403 && empty.writes.length === 0, "5. an empty allowlist refuses everyone", `${empty.callback.status}`);

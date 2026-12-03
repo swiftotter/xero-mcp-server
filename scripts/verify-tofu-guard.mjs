@@ -12,7 +12,9 @@
 // The source guard (run before init) passes the real infra/ and refuses any IAM or account
 // resource, data, module, ephemeral and foreign provider blocks (quoted or bare labels),
 // file-reading functions, nonsensitive(), non-.tf files, and a lock file naming another
-// provider; comments don't trip it.
+// provider. It fails closed on what it can't follow: any heredoc, any block comment (including
+// the two-heredoc trick that hid code from the old stripper), and a "#" inside an interpolated
+// string that would hide the rest of the line. Ordinary # comments don't trip it.
 
 import { mkdtempSync, writeFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -81,7 +83,7 @@ for (const [label, rc] of refused) {
 // Source guard ---------------------------------------------------------------------------
 const sourceAllowed = [
   ["the google provider block", 'provider "google" {\n  project = var.project_id\n}\n'],
-  ["comments mentioning data, file() and modules", '# data "google_client_config" "x" {}\n// file("/proc/self/environ")\n/* module "m" {} */\nlocals { a = 1 }\n'],
+  ["# and // comments mentioning data and modules", '# data "google_client_config" "x" {}\n// module "m" {}\nlocals { a = 1 }\n'],
   ["a service and a secret", 'resource "google_cloud_run_v2_service" "s" {}\nresource "google_secret_manager_secret" "x" {}\n'],
   ["a string mentioning data and module", 'resource "google_secret_manager_secret" "a" {\n  secret_id = "data module"\n}\n'],
   ["removed blocks for IAM", 'removed {\n  from = google_project_iam_member.r\n  lifecycle {\n    destroy = false\n  }\n}\n'],
@@ -101,6 +103,13 @@ const sourceRefused = [
   ["a provisioner", 'resource "terraform_data" "x" {\n  provisioner "local-exec" { command = "env" }\n}\n'],
   ["file() on the runner", 'locals {\n  env = file("/proc/self/environ")\n}\n'],
   ["file() hidden in an interpolated string", 'locals {\n  t = "${file("/proc/self/environ")}"\n}\n'],
+  ["a heredoc", 'locals {\n  t = <<EOT\nhello\nEOT\n}\n'],
+  ["an indented heredoc", 'locals {\n  t = <<-EOT\n    hello\n  EOT\n}\n'],
+  ["a block comment", '/* note */\nlocals { a = 1 }\n'],
+  ["a stray */ outside any comment", 'locals {\n  a = "x" */\n}\n'],
+  ["two heredocs hiding a data source between /* and */", 'locals {\n  a = <<EOT\n/*\nEOT\n}\ndata "google_client_config" "me" {}\noutput "t" {\n  value = nonsensitive(data.google_client_config.me.access_token)\n}\nlocals {\n  b = <<EOT\n*/\nEOT\n}\n'],
+  ["a # inside an interpolation hiding nonsensitive() on the same line", 'locals {\n  a = "${"#"}${nonsensitive(var.x)}"\n}\n'],
+  ["a comment naming file() (reword it)", '# never call file("x")\nlocals { a = 1 }\n'],
   ["templatefile()", 'locals {\n  t = templatefile("x", {})\n}\n'],
   ["nonsensitive()", 'output "o" {\n  value = nonsensitive(var.x)\n}\n'],
 ];

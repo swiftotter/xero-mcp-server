@@ -23,7 +23,15 @@ A second Cloud Run service, `xero-mcp-ro`, runs the same image with `READ_ONLY=1
 
 - **It asks Xero for read scopes only, and refuses anything more.** Exactly `openid profile email offline_access accounting.contacts.read accounting.settings.read accounting.invoices.read accounting.manualjournals.read accounting.reports.balancesheet.read`. If the grant Xero returns at `/callback` contains any other scope, or doesn't say which scopes it holds, sign-in is refused and nothing is stored. Scope names per [Xero's scopes guide](https://developer.xero.com/documentation/guides/oauth2/scopes/): credit notes are read under `accounting.invoices.read`, accounts and tracking categories under `accounting.settings.read`.
 - **It has 8 tools, all read-only:** `get-contact`, `list-contacts`, `list-accounts`, `list-tracking-categories`, `list-invoices`, `list-credit-notes`, `list-manual-journals`, `list-report-balance-sheet`.
-- **Only allowlisted Xero users can sign in.** `READ_ONLY_ALLOWED_EMAILS` (a verified Xero email) and `READ_ONLY_ALLOWED_XERO_USER_IDS` are checked at `/callback`, before any token is stored or issued. Both are set in `infra/variables.tf`.
+- **Only allowlisted Xero users can sign in, and it fails closed.** The allowlist is checked at `/callback`, before any token is stored or issued, and set in `infra/variables.tf`. It starts empty, so nobody can sign in until an id is pinned.
+  - The primary gate is `READ_ONLY_ALLOWED_XERO_USER_IDS` (`ro_allowed_xero_user_ids`). Xero assigns the id, and nobody signing in can choose it.
+  - `READ_ONLY_ALLOWED_EMAILS` matches only when Xero reports `email_verified` as `true`, which Xero doesn't appear to send. Anyone can create a Xero login with any address.
+
+  **To admit a user** (ops-agents@swiftotter.com first):
+  1. They Connect, and the sign-in is refused.
+  2. The refusal page and the `[oauth] read-only sign-in refused` log line show their Xero user id and the email Xero reported.
+  3. Check that the email is who you expect, then add the id to `ro_allowed_xero_user_ids` by pull request.
+  4. After the merge deploys, they Connect again.
 - **Its tokens and the full service's tokens can't be swapped.** It signs with its own key (`xero-ro-mcp-jwt-secret`, which its runner can read and the full service's can't), puts `mode: "ro"` in every token, and stores refresh tokens as `xero-ro-refresh-token-<xero_userid>`. Each service refuses the other's tokens even if the keys matched.
 
 Add it in Claude the same way as the full service, with the `-ro` URL.
