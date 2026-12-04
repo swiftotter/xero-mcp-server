@@ -43,7 +43,7 @@
 //      no array case exercises: add-timesheet-line with its `timesheetLine`
 //      object as a JSON string.
 //   7. Coercion stays narrow: a non-JSON string still fails with the original
-//      "Expected array" error, and confirm:"true" is still rejected (a
+//      "expected array" error, and confirm:"true" is still rejected (a
 //      stringified boolean must never satisfy the confirmation gate).
 
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -293,7 +293,7 @@ const notJsonText = await callText("create-manual-journal", {
   manualJournalLines: "not json",
   purpose: "verify non-JSON string still fails",
 });
-if (/Expected array, received string/.test(notJsonText)) {
+if (/expected array, received string/i.test(notJsonText)) {
   pass("a non-JSON string still fails with the original type error");
 } else {
   fail(
@@ -308,7 +308,7 @@ const stringConfirmText = await callText("create-manual-journal", {
   purpose: "verify stringified boolean cannot confirm",
   confirm: "true",
 });
-if (/Expected boolean, received string/.test(stringConfirmText)) {
+if (/expected boolean, received string/i.test(stringConfirmText)) {
   pass('confirm:"true" is still rejected (scalars stay strict)');
 } else {
   fail(

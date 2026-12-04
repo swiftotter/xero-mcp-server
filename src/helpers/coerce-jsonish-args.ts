@@ -15,21 +15,16 @@ import type { ZodRawShapeCompat } from "@modelcontextprotocol/sdk/server/zod-com
 // `page: "1"` are still errors, so the write-confirmation gate can never be
 // tripped by a stringified boolean.
 //
-// The published JSON Schema must not change, and it doesn't: the SDK's zod-v3
-// conversion path (zod-to-json-schema) emits the INNER schema for a ZodEffects,
-// so clients see the same `type: "array"`, the same items, the same descriptions
-// and the same required list as before. That behaviour comes from
-// zod-to-json-schema's `effectStrategy`, whose DEFAULT is "input" — note the SDK
-// only ever overrides the neighbouring `pipeStrategy` (which governs ZodPipeline,
-// not effects), so this rests on a library default the SDK never sets. Which is
-// why it is asserted rather than trusted: `npm run verify:schemas` diffs coerced
-// against un-coerced registration for every tool, so a change to that default —
-// or a lossy rebuild below — fails CI instead of shipping.
-//
-// The same check also covers a future move to zod v4: the SDK picks its v4
-// conversion branch by looking for a `_zod` marker on the schema, and nodes built
-// with the v3 API here never carry one, so the v3 branch stays selected until
-// this file is deliberately migrated.
+// The published JSON Schema must not change, and it doesn't. In zod v4 a
+// preprocess is a ZodPipe whose `in` is a ZodTransform, and zod's JSON Schema
+// emitter, in `io: "input"` mode, emits the pipe's `out` (the inner schema) when
+// its `in` is a transform (`pipeProcessor` in zod/v4/core/json-schema-processors).
+// The SDK's v4 conversion passes `io: opts.pipeStrategy ?? "input"` and never sets
+// pipeStrategy for tool input schemas, so clients see the same `type: "array"`, the
+// same items, the same descriptions and the same required list as before. That
+// rests on a library default and on zod's special case, which is why it is asserted
+// rather than trusted: `npm run verify:schemas` diffs coerced against un-coerced
+// registration for every tool, so a change to either fails CI instead of shipping.
 
 // Depth cap: a guard against a pathological/recursive schema, not a real limit —
 // the deepest tool schema here is ~3 levels (param -> array -> object -> array).
@@ -43,56 +38,56 @@ const parseJsonish = (value: unknown): unknown => {
     return JSON.parse(trimmed);
   } catch {
     // Not JSON after all. Hand the original string back so the client sees the
-    // real type error ("Expected array, received string") rather than a
+    // real type error ("expected array, received string") rather than a
     // confusing complaint about JSON syntax.
     return value;
   }
 };
 
-// Rebuilding a Zod node means constructing the same class with the same _def and
-// one field swapped, which keeps everything else the node carries (description,
-// array min/max checks, object unknown-key policy). Zod's public API has no
-// "replace my inner type" operation, hence the _def access.
-type AnyDef = Record<string, unknown> & { typeName: z.ZodFirstPartyTypeKind };
+// Rebuilding a Zod node means cloning it with the same def and one field
+// swapped, which keeps everything else the def carries (array min/max checks,
+// object catchall/unknown-key policy). In v4 a `.describe()` lives in the global
+// registry keyed by instance, not on the def, so the clone is made with
+// `parent: true`: the registry walks `_zod.parent` and the clone inherits the
+// original's description. Zod's public API has no "replace my inner type"
+// operation, hence the def access.
+type AnyDef = z.core.$ZodTypeDef & Record<string, unknown>;
 
-const rebuild = (schema: z.ZodTypeAny, patch: Record<string, unknown>): z.ZodTypeAny => {
-  const ctor = schema.constructor as new (def: unknown) => z.ZodTypeAny;
-  return new ctor({ ...(schema._def as AnyDef), ...patch });
-};
+const rebuild = (schema: z.ZodType, patch: Record<string, unknown>): z.ZodType =>
+  schema.clone({ ...(schema.def as AnyDef), ...patch } as z.core.$ZodTypeDef, {
+    parent: true,
+  });
 
-const coerceJsonish = (schema: z.ZodTypeAny, depth = 0): z.ZodTypeAny => {
+const coerceJsonish = (schema: z.ZodType, depth = 0): z.ZodType => {
   if (depth >= MAX_DEPTH) return schema;
-  const def = schema._def as AnyDef;
+  const def = schema.def as AnyDef;
 
-  switch (def.typeName) {
-    case z.ZodFirstPartyTypeKind.ZodArray: {
+  switch (def.type) {
+    case "array": {
       const element = coerceJsonish(
-        (def as unknown as z.ZodArrayDef).type,
+        (schema as z.ZodArray<z.ZodType>).element,
         depth + 1,
       );
-      return z.preprocess(parseJsonish, rebuild(schema, { type: element }));
+      return z.preprocess(parseJsonish, rebuild(schema, { element }));
     }
 
-    case z.ZodFirstPartyTypeKind.ZodObject: {
-      const shape = (schema as z.ZodObject<z.ZodRawShape>).shape;
-      const coercedShape: z.ZodRawShape = Object.fromEntries(
+    case "object": {
+      const shape = (schema as z.ZodObject).shape;
+      const coercedShape: Record<string, z.ZodType> = Object.fromEntries(
         Object.entries(shape).map(([key, value]) => [
           key,
-          coerceJsonish(value, depth + 1),
+          coerceJsonish(value as z.ZodType, depth + 1),
         ]),
       );
-      return z.preprocess(
-        parseJsonish,
-        rebuild(schema, { shape: () => coercedShape }),
-      );
+      return z.preprocess(parseJsonish, rebuild(schema, { shape: coercedShape }));
     }
 
     // Wrappers: recurse into the inner type and put the wrapper back, so an
     // optional array still reports as optional to the schema converter.
-    case z.ZodFirstPartyTypeKind.ZodOptional:
-    case z.ZodFirstPartyTypeKind.ZodNullable:
-    case z.ZodFirstPartyTypeKind.ZodDefault: {
-      const inner = (def as unknown as { innerType: z.ZodTypeAny }).innerType;
+    case "optional":
+    case "nullable":
+    case "default": {
+      const inner = (def as unknown as { innerType: z.ZodType }).innerType;
       const coerced = coerceJsonish(inner, depth + 1);
       return coerced === inner ? schema : rebuild(schema, { innerType: coerced });
     }
@@ -109,17 +104,16 @@ const coerceJsonish = (schema: z.ZodTypeAny, depth = 0): z.ZodTypeAny => {
  * Returns the tool's raw Zod shape with every array/object node made tolerant of
  * a JSON-string encoding. The published JSON Schema is unchanged.
  *
- * The walk reads zod-v3 internals, and `ZodRawShapeCompat` can legally hold v4
- * values — the SDK supports mixed shapes. There are none in this codebase, and a
- * v4 value would fall through the `default` case untouched (no `_def.typeName`)
- * rather than break, so a migration loses the tolerance before it loses
- * correctness.
+ * The walk reads zod-v4 internals (`def.type`). Every schema in this codebase is
+ * built with the zod v4 API; a value without a v4 def would fall through the
+ * `default` case untouched rather than break, so a mismatch loses the tolerance
+ * before it loses correctness.
  */
 export function coerceJsonishShape(shape: ZodRawShapeCompat): ZodRawShapeCompat {
   return Object.fromEntries(
     Object.entries(shape).map(([key, value]) => [
       key,
-      coerceJsonish(value as z.ZodTypeAny),
+      coerceJsonish(value as unknown as z.ZodType),
     ]),
   ) as ZodRawShapeCompat;
 }
