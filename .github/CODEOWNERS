@@ -7,4 +7,3 @@
 # and the one-time setup of the CI accounts.
 /infra/ @swiftotter/security
 /scripts/smoke-deploy.mjs @swiftotter/security
-/scripts/bootstrap-ci.sh @swiftotter/security

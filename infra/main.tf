@@ -3,8 +3,8 @@
 # Plan on every pull request (.github/workflows/plan.yml), apply on merge to main
 # (.github/workflows/deploy.yaml).
 #
-# What CI can NOT do, by design, lives in scripts/bootstrap-ci.sh, which a person reviews and
-# runs: every IAM grant (who can read which secret, invoke which service, act as which
+# What CI can NOT do, by design, lives in gcp-infrastructure (internal-mcps-xero.tf), applied by that repo's
+# pipeline on merge: every IAM grant (who can read which secret, invoke which service, act as which
 # account), the runner and CI accounts, custom roles and sign-in. The deploy account holds no
 # IAM permission at all, and .github/scripts/check-tofu-plan.mjs refuses any IAM resource here
 # before every plan and apply (README > Infrastructure).
@@ -96,7 +96,7 @@ resource "google_cloud_run_v2_service" "xero_mcp" {
 # ---------------------------------------------------------------------------------------------
 # xero-mcp-ro: the read-only service for the Managed Agents. Same image with READ_ONLY=1:
 # read scopes only, eight read tools, an allowlist, its own signing key and secrets
-# (src/server-mode.ts). Its shell is created by scripts/bootstrap-ci.sh; adopted.
+# (src/server-mode.ts). Created by its first apply.
 # ---------------------------------------------------------------------------------------------
 resource "google_cloud_run_v2_service" "xero_mcp_ro" {
   name                = local.ro_service
@@ -190,7 +190,7 @@ resource "google_cloud_run_v2_service" "xero_mcp_ro" {
 }
 
 # Anyone may reach both services (each is an OAuth server, and /mcp checks its own tokens).
-# That invoker grant is IAM, so scripts/bootstrap-ci.sh sets it, not this file.
+# That invoker grant is IAM, so gcp-infrastructure sets it, not this file.
 
 output "url" {
   value = local.public_url

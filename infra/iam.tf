@@ -2,17 +2,17 @@
 #
 # Zero trust for the pipeline: CI can't change IAM at all. Every grant (the runners' reads of
 # the named secrets, their project-number-conditioned per-user grants, who may invoke the two
-# services, who may act as the runners) and both runner accounts are set by
-# scripts/bootstrap-ci.sh, a script a person reviews and runs (README > Infrastructure). The
+# services, who may act as the runners) and both runner accounts are in
+# gcp-infrastructure (internal-mcps-xero.tf), applied by that repo's pipeline on merge (README > Infrastructure). The
 # plan guard refuses any IAM resource here, so a merged change can't bring one back.
 
 # ---------------------------------------------------------------------------------------------
 # Secrets: metadata only. Values are added by a person (README > Infrastructure > Secrets);
-# nothing here reads or writes one, and nothing here sets who can read one. All four exist;
-# adopted.
+# nothing here reads or writes one, and nothing here sets who can read one. All three exist;
+# adopted. xero-mcp-ro's signing key is created by the deploy workflow, not here.
 # ---------------------------------------------------------------------------------------------
 resource "google_secret_manager_secret" "managed" {
-  for_each  = toset(["xero-app-id", "xero-app-secret", "mcp-jwt-secret", "xero-ro-mcp-jwt-secret"])
+  for_each  = toset(["xero-app-id", "xero-app-secret", "mcp-jwt-secret"])
   secret_id = each.key
 
   replication {
@@ -28,7 +28,7 @@ resource "google_secret_manager_secret" "managed" {
 }
 
 # ---------------------------------------------------------------------------------------------
-# Moved out of OpenTofu into scripts/bootstrap-ci.sh. `destroy = false` takes them out of state
+# Moved out of OpenTofu into gcp-infrastructure (internal-mcps-xero.tf). `destroy = false` takes them out of state
 # without touching GCP: the bindings and accounts stay exactly as the script set them. Where
 # state never held them (this directory was never applied before this change), these are
 # no-ops.

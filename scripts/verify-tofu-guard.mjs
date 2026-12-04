@@ -2,12 +2,12 @@
 // Verifies .github/scripts/check-tofu-plan.mjs, the guard CI runs on infra/ before every plan
 // and apply. Offline: feeds it hand-written plan changes and source snippets.
 //
-// Pass criteria: rolling the two services and the four secrets' metadata passes, as do no-ops
-// and forgetting the IAM resources this PR moved to scripts/bootstrap-ci.sh. Any IAM change at
+// Pass criteria: rolling the two services and the three secrets' metadata passes, as do no-ops
+// and forgetting the IAM resources moved to gcp-infrastructure. Any IAM change at
 // all is refused (create, update or delete, project, secret, service or account IAM, bindings,
 // policies, custom roles, keys, accounts), as are deletes and replacements of anything, a
 // service running as the other runner or the default account, a service infra/ doesn't run,
-// turning off the invoker IAM check, and a secret outside the four.
+// turning off the invoker IAM check, and a secret outside the three.
 //
 // The source guard (run before init) passes the real infra/ and refuses any IAM or account
 // resource, data, module, ephemeral and foreign provider blocks (quoted or bare labels),
@@ -46,7 +46,7 @@ const allowed = [
   ["xero-mcp-ro rolled, as its runner (full path name)", service("projects/internal-mcps-496022/locations/us-central1/services/xero-mcp-ro", RO_RUNNER)],
   ["xero-mcp-ro adopted with an update", service("xero-mcp-ro", RO_RUNNER, ["update"])],
   ["xero-mcp-ro left alone (no-op), whatever its env", service("xero-mcp-ro", RO_RUNNER, ["no-op"], {}, [])],
-  ["a named secret's metadata", change("google_secret_manager_secret", { secret_id: "xero-ro-mcp-jwt-secret" }, ["update"])],
+  ["a named secret's metadata", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret" }, ["update"])],
   ["a named secret with empty expiry, rotation and topics", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret", expire_time: "", ttl: null, rotation: [], topics: [] }, ["update"])],
   ["an IAM resource left alone", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["no-op"])],
   ["an IAM resource forgotten (removed, destroy = false)", projectIam("roles/secretmanager.admin", RUNNER, undefined, ["forget"])],
@@ -85,7 +85,8 @@ const refused = [
   ["xero-mcp-ro mounting mcp-jwt-secret as a volume", service("xero-mcp-ro", RO_RUNNER, ["update"], {}, RO_ENV, [{ name: "v", secret: [{ secret: "mcp-jwt-secret" }] }])],
   ["xero-mcp-ro with no containers in the plan", change("google_cloud_run_v2_service", { name: "xero-mcp-ro", template: [{ service_account: RO_RUNNER }] }, ["update"])],
   ["turning off the invoker IAM check", service("xero-mcp", RUNNER, ["update"], { invoker_iam_disabled: true })],
-  ["a secret outside the four", change("google_secret_manager_secret", { secret_id: "tempo-mcp-jwt-secret" })],
+  ["a secret outside the three", change("google_secret_manager_secret", { secret_id: "tempo-mcp-jwt-secret" })],
+  ["xero-mcp-ro's signing key (the Deploy workflow owns it)", change("google_secret_manager_secret", { secret_id: "xero-ro-mcp-jwt-secret" })],
   ["a ttl on the signing key (a delayed delete)", change("google_secret_manager_secret", { secret_id: "mcp-jwt-secret", ttl: "86400s" }, ["update"])],
   ["an expire_time on the app secret", change("google_secret_manager_secret", { secret_id: "xero-app-secret", expire_time: "2027-01-01T00:00:00Z" }, ["update"])],
   ["a rotation schedule on a secret", change("google_secret_manager_secret", { secret_id: "xero-app-id", rotation: [{ rotation_period: "3600s" }] }, ["update"])],

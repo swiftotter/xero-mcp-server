@@ -34,10 +34,10 @@ Xero MCP server (TypeScript). Build locally with `npm run build` (`src/` → `di
 
 Production is two Cloud Run services in GCP project `internal-mcps-496022`, region `us-central1`, both running the same image: **`xero-mcp`** (all 60 tools) at `https://xero-mcp-1074937591843.us-central1.run.app`, and **`xero-mcp-ro`** (`READ_ONLY=1`, 8 tools) at `https://xero-mcp-ro-1074937591843.us-central1.run.app`.
 
-**The services are OpenTofu in `infra/`; every IAM grant is `scripts/bootstrap-ci.sh`.**
+**The services are OpenTofu in `infra/`; every IAM grant is in gcp-infrastructure (`internal-mcps-xero.tf`).**
 
-- `infra/`, applied by CI, holds the two services (scaling, env, image) and the four named secrets' metadata. Never change them with `gcloud`; the next deploy reverts it.
-- **CI can't change IAM at all**, by design. Every grant lives in `bootstrap-ci.sh`, which a person reviews and runs. This includes the runners' secret reads and per-user prefix grants, who may invoke the services, who may act as the runners, the CI accounts, the custom roles and the state bucket.
+- `infra/`, applied by CI, holds the two services (scaling, env, image) and the three named secrets' metadata. Never change them with `gcloud`; the next deploy reverts it. The Deploy workflow creates `xero-ro-mcp-jwt-secret` once.
+- **This repo's CI can't change IAM at all**, by design. Every grant (runners' secret reads and per-user prefix grants, invokers, who may act as the runners, the CI accounts, the custom roles, the state bucket) is a pull request to gcp-infrastructure, applied by its pipeline on merge. No person runs a script.
 - Never add an IAM or `google_service_account` resource to `infra/`. The plan guard (`.github/scripts/check-tofu-plan.mjs`) refuses it, and the deployer has no permission to apply it.
 - `.github/workflows/plan.yml` posts a `tofu plan` on every PR.
 - Existing resources are adopted with `import` blocks in `infra/imports.tf`, never recreated.

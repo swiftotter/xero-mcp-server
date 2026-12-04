@@ -14,14 +14,14 @@ Everything below is declared in [`infra/`](../infra/) (OpenTofu) and applied by 
   - `xero-mcp-ro`: `READ_ONLY=1`, 8 read-only tools, allowlisted sign-in. `https://xero-mcp-ro-1074937591843.us-central1.run.app`. 0 to 1 instances, 1Gi, runs as `xero-ro-mcp-runner`.
   - On each: MCP endpoint `<URL>/mcp`, OAuth discovery `<URL>/.well-known/oauth-authorization-server`, status `<URL>/status` (`/healthz` is reserved by Cloud Run's frontend and 404s).
 - **Container image:** `us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server`, deployed by digest.
-- **Runner accounts and grants** (`scripts/bootstrap-ci.sh`; CI can't change IAM):
+- **Runner accounts and grants** ([gcp-infrastructure](https://github.com/swiftotter/gcp-infrastructure/blob/main/internal-mcps-xero.tf); this repo's CI can't change IAM):
   - Each reads `xero-app-id`, `xero-app-secret` and its own signing key (`mcp-jwt-secret` or `xero-ro-mcp-jwt-secret`), never the other's.
   - Each administers only its own per-user refresh-token secrets (`xero-refresh-token-` or `xero-ro-refresh-token-`) and reads only its own revocation secrets (`mcp-revoke-xero-` or `mcp-revoke-xero-ro-`), by project-number name conditions. Both may create secrets (a custom role holding only `secretmanager.secrets.create`).
-  - `xero-mcp-runner`'s old unconditional `roles/secretmanager.admin` on the whole project (from `deploy-shared.sh`) is removed by the same script, after the conditional grants are in place.
+  - `xero-mcp-runner`'s old unconditional `roles/secretmanager.admin` on the whole project (from `deploy-shared.sh`) is removed there, after the conditional grants are in place.
   - Anyone may invoke both services (`allUsers` run.invoker); each is an OAuth server and checks its own tokens.
-- **CI accounts** (`scripts/bootstrap-ci.sh`), both keyless through Workload Identity Federation:
+- **CI accounts** (gcp-infrastructure), both keyless through Workload Identity Federation:
   - `xero-mcp-tofu-plan`: read-only; plans every pull request.
-  - `xero-mcp-deployer`: applies `infra/`; only from the `production` environment on `main`. It can roll the two services as their runners, push images and update the four secrets' settings. It holds no IAM permission.
+  - `xero-mcp-deployer`: applies `infra/`; only from the `production` environment on `main`. It can roll the two services as their runners, push images and update the named secrets' settings. It holds no IAM permission.
 - **Secrets in Secret Manager:**
   - `xero-app-id`, `xero-app-secret`: the SwiftOtter Web app credentials from developer.xero.com (one app, both services)
   - `mcp-jwt-secret`, `xero-ro-mcp-jwt-secret`: HS256 signing keys for the tokens each service issues
@@ -150,7 +150,7 @@ At SwiftOtter's scale (~20 teammates, sporadic MCP usage), Cloud Run + Cloud Bui
 - `src/mcp-handler.ts` — JWT-gated `/mcp` Streamable HTTP transport with per-session stdio children
 - `src/clients/auth/authorization-code-xero-client.ts` — runtime Xero refresh-token grant, used inside the per-session child
 - `infra/` — OpenTofu for both services and the named secrets' metadata (no IAM)
-- `scripts/bootstrap-ci.sh` — every IAM grant and account (runners' grants, invokers, CI accounts, keyless sign-in, custom roles, state bucket); run by a person
+- gcp-infrastructure `internal-mcps-xero.tf` — every IAM grant and account (runners' grants, invokers, CI accounts, keyless sign-in, state bucket); applied by its pipeline
 - `.github/scripts/check-tofu-plan.mjs` — the source guard (before sign-in) and plan guard (before apply): no IAM in `infra/`
 - `src/consent.ts`, `src/revocation.ts`, `src/server-mode.ts` — consent page, revocation check, read-only mode
 - `scripts/README-onboarding.md` — admin runbook (one-time GCP setup + per-user onboarding)

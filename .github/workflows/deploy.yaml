@@ -2,9 +2,10 @@ name: Deploy
 
 # Runs on merge to main. Builds the image, then `tofu apply` sets both Cloud Run services
 # (xero-mcp and the read-only xero-mcp-ro) and their secrets' metadata to exactly what infra/
-# says, running that image. No IAM: every grant lives in scripts/bootstrap-ci.sh. Then it smokes both and rolls back on failure.
+# says, running that image. No IAM: every grant lives in gcp-infrastructure (internal-mcps-xero.tf).
+# Then it smokes both and rolls back on failure.
 # Signs in keylessly (Workload Identity Federation) as the deploy account, which only jobs in
-# this repo's `production` environment on main can do (scripts/bootstrap-ci.sh, step 4).
+# this repo's `production` environment on main can do.
 on:
   push:
     branches: [main]
@@ -56,8 +57,8 @@ jobs:
       - name: Authenticate to GCP (keyless)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+          workload_identity_provider: projects/1074937591843/locations/global/workloadIdentityPools/github/providers/github
+          service_account: xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com
 
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
@@ -176,8 +177,8 @@ jobs:
       - name: Authenticate to GCP (keyless)
         uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          workload_identity_provider: ${{ vars.GCP_WIF_PROVIDER }}
-          service_account: ${{ vars.GCP_DEPLOYER_SA }}
+          workload_identity_provider: projects/1074937591843/locations/global/workloadIdentityPools/github/providers/github
+          service_account: xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com
 
       - name: Set up gcloud
         uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
@@ -194,12 +195,31 @@ jobs:
         working-directory: infra
         run: tofu init -input=false -lockfile=readonly -backend-config="bucket=${TOFU_STATE_BUCKET}"
 
+      # xero-mcp-ro's signing key: created once, with a value generated here and piped
+      # straight into Secret Manager (never printed, never in state or on a command line).
+      # Idempotent: an existing key is left alone. Before the apply, which mounts it.
+      - name: Ensure xero-mcp-ro's signing key
+        env:
+          SECRET: xero-ro-mcp-jwt-secret
+        run: |
+          set -o pipefail
+          if ! gcloud secrets describe "$SECRET" --project="${GCP_PROJECT}" >/dev/null 2>&1; then
+            gcloud secrets create "$SECRET" --project="${GCP_PROJECT}" --replication-policy=automatic
+          fi
+          versions=$(gcloud secrets versions list "$SECRET" --project="${GCP_PROJECT}" --filter='state=ENABLED' --format='value(name)')
+          if [ -z "$versions" ]; then
+            openssl rand -hex 64 | gcloud secrets versions add "$SECRET" --project="${GCP_PROJECT}" --data-file=- >/dev/null
+            echo "Generated the first signing key."
+          else
+            echo "Signing key exists."
+          fi
+
       # What to roll back to if the smoke test fails: for EACH service, the image of
       # the revision serving it right now, so each goes back to what it last ran.
       # xero-mcp needs one: a failed lookup fails the job BEFORE the update, since a
       # silently empty target would skip the rollback and leave a bad deploy live.
-      # xero-mcp-ro may have none of its own yet (its first deploy replaces the
-      # placeholder image scripts/bootstrap-ci.sh gave it); then its rollback is skipped.
+      # xero-mcp-ro may not exist yet (its first deploy creates it); then its rollback
+      # is skipped.
       - name: Record the currently serving images
         id: prev
         run: |
@@ -226,7 +246,11 @@ jobs:
             printf '%s' "${img}"
           }
           PREV_IMAGE=$(serving_image "${SERVICE_NAME}")
-          PREV_RO_IMAGE=$(serving_image "${RO_SERVICE_NAME}")
+          PREV_RO_IMAGE=""
+          if gcloud run services list --project="${GCP_PROJECT}" --region="${GCP_REGION}" \
+            --filter="metadata.name=${RO_SERVICE_NAME}" --format='value(metadata.name)' | grep -qx "${RO_SERVICE_NAME}"; then
+            PREV_RO_IMAGE=$(serving_image "${RO_SERVICE_NAME}")
+          fi
           if [ -z "${PREV_IMAGE}" ]; then
             echo "::warning::${SERVICE_NAME} has no serving revision; this deploy has no rollback target."
           fi
@@ -399,6 +423,19 @@ jobs:
           fi
           [ -z "${FAILED}" ] || exit 1
           echo "::error::Deploy failed its checks and was rolled back."
+
+      # The JSON keys from before federation: this deploy signed in without one, so delete
+      # them. Idempotent. The account may list and delete its own keys, never create one.
+      - name: Delete the deploy account's old keys
+        env:
+          SA: xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com
+        run: |
+          # Listed into a variable first, so a failed listing stops the step.
+          keys=$(gcloud iam service-accounts keys list --iam-account="$SA" --managed-by=user --format='value(name.basename())')
+          for key in $keys; do
+            gcloud iam service-accounts keys delete "$key" --iam-account="$SA" --quiet
+          done
+          echo "Old keys deleted: ${keys:-none}"
 
       - name: Rollout summary
         if: always()

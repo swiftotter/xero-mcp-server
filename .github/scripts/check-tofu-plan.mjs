@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 // Refuses an OpenTofu configuration or plan for infra/ that does anything but roll the two
-// Cloud Run services and the four named secrets' metadata.
+// Cloud Run services and the three named secrets' metadata.
 //
 //   node .github/scripts/check-tofu-plan.mjs --source infra     before `tofu init`
 //   tofu show -json plan.out | node .github/scripts/check-tofu-plan.mjs
 //
 // Why: zero trust for the pipeline. CI can't change IAM at all: every grant, account, custom
-// role and sign-in lives in scripts/bootstrap-ci.sh, which a person reviews and runs, and the
+// role and sign-in lives in gcp-infrastructure, applied by its own pipeline, and the
 // deploy account holds no IAM permission. This guard makes the same rule visible on the pull
 // request (plan.yml) and a hard stop right before apply (deploy.yaml), so a change that tries
 // to bring IAM back into infra/ fails loudly instead of failing on a permission error. It lives
@@ -41,7 +41,7 @@
 //   - Cloud Run: only xero-mcp and xero-mcp-ro, each running as its own runner
 //     (SERVICE_RUNNERS), never with the invoker IAM check turned off; xero-mcp-ro always
 //     with READ_ONLY=1 and only its own secrets (never mcp-jwt-secret);
-//   - secrets: only the four named ones, and never with an expiry (expire_time, ttl), a
+//   - secrets: only the three named ones, and never with an expiry (expire_time, ttl), a
 //     rotation schedule or notification topics. An expiry is a delayed delete: GCP removes the
 //     secret and every version at that time, which would take a signing key with it.
 // Node built-ins only; dependency-free so CI runs it without npm ci.
@@ -55,7 +55,7 @@ const PROJECT_ID = "internal-mcps-496022";
 const RUNNER = `xero-mcp-runner@${PROJECT_ID}.iam.gserviceaccount.com`;
 const RO_RUNNER = `xero-ro-mcp-runner@${PROJECT_ID}.iam.gserviceaccount.com`;
 const SERVICE_RUNNERS = { "xero-mcp": RUNNER, "xero-mcp-ro": RO_RUNNER };
-const NAMED_SECRETS = new Set(["xero-app-id", "xero-app-secret", "mcp-jwt-secret", "xero-ro-mcp-jwt-secret"]);
+const NAMED_SECRETS = new Set(["xero-app-id", "xero-app-secret", "mcp-jwt-secret"]);
 const ALLOWED_TYPES = new Set(["google_cloud_run_v2_service", "google_secret_manager_secret"]);
 const ALLOWED_ACTIONS = new Set(["no-op", "read", "create", "update", "forget"]);
 const basename = (v) => String(v ?? "").split("/").pop();
@@ -110,7 +110,7 @@ export function checkChange(rc) {
   const changes = actions.some((a) => a === "create" || a === "update" || a === "delete");
   if (!changes) return problems;
   if (!ALLOWED_TYPES.has(rc.type)) {
-    problems.push(`${where}: ${rc.type} is not something infra/ may change (IAM and accounts belong to scripts/bootstrap-ci.sh)`);
+    problems.push(`${where}: ${rc.type} is not something infra/ may change (IAM and accounts belong to gcp-infrastructure)`);
     return problems;
   }
   const after = rc.change.after ?? {};
@@ -129,7 +129,7 @@ export function checkChange(rc) {
 
   if (rc.type === "google_secret_manager_secret") {
     if (!NAMED_SECRETS.has(basename(after.secret_id))) {
-      problems.push(`${where}: secret ${after.secret_id} is not one of the four infra/ manages`);
+      problems.push(`${where}: secret ${after.secret_id} is not one of the three infra/ manages`);
     }
     const set = (v) => v !== null && v !== undefined && v !== "" && !(Array.isArray(v) && v.length === 0);
     for (const k of ["expire_time", "ttl", "rotation", "topics"]) {

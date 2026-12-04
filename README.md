@@ -291,16 +291,10 @@ NOTE: For Windows ensure the `args` path escapes the `\` between folders ie. `"C
 
 ## Infrastructure
 
-The pipeline is zero trust: **CI can't change IAM at all.** It is split in two:
+The pipeline is zero trust: **this repo's CI can't change IAM at all.**
 
-- **[`infra/`](infra/) (OpenTofu, applied by CI)** holds only the two Cloud Run services and the four named secrets' metadata (never a value, never who can read one).
-- **[`scripts/bootstrap-ci.sh`](scripts/bootstrap-ci.sh) (run by a person)** holds every grant and account:
-  - the runner accounts (`xero-mcp-runner`, `xero-ro-mcp-runner`), the named secrets each reads, and their per-user secret grants, conditioned on a name prefix using the project number as Secret Manager requires;
-  - who may invoke the two services;
-  - who may act as the runners;
-  - the CI accounts, their keyless sign-in, the custom roles and the state bucket.
-
-  It prints its commands by default; `--execute` runs them, and it is safe to re-run. Change IAM by changing this script in a pull request, then running it.
+- **[`infra/`](infra/) (OpenTofu, applied by CI)** holds only the two Cloud Run services and the three named secrets' metadata (never a value, never who can read one). The Deploy workflow creates `xero-ro-mcp-jwt-secret` once, with a generated value it never prints.
+- **Every grant and account** is in [gcp-infrastructure](https://github.com/swiftotter/gcp-infrastructure/blob/main/internal-mcps-xero.tf): the runner accounts and the secrets each reads, their per-user grants (conditioned by project number), who may invoke or act as what, the CI accounts and the state bucket. Change IAM with a pull request there; its pipeline applies it on merge.
 
 How CI applies `infra/`:
 
@@ -308,10 +302,10 @@ How CI applies `infra/`:
 - **Two guards in `.github/scripts/check-tofu-plan.mjs`:**
   - **The plan guard** refuses any IAM change, any delete or replacement, a service running as anything but its own runner, and a secret outside the four.
   - **The source guard** (`--source`) runs before anything signs in, because `tofu plan` runs the configuration with real credentials. It refuses an `infra/` with any IAM or account resource, any provider but google, a data source, a module, a function that reads the runner's files, a `terraform` block that sets anything but the version, the google provider and the gcs backend (so no state encryption, whose `external` key provider runs a command), or a committed `infra/.terraform`.
-- **CODEOWNERS:** `infra/`, `.github/`, `scripts/smoke-deploy.mjs` and `scripts/bootstrap-ci.sh` need the security team's review.
+- **CODEOWNERS:** `infra/`, `.github/` and `scripts/smoke-deploy.mjs` need the security team's review.
 - **On merge to main**, `.github/workflows/deploy.yaml` builds the image, plans with it, runs the guard again and applies. It then smoke-tests both services, and if either fails, rolls each back to the image it last ran.
 - **Both sign in keylessly** through Workload Identity Federation: the plan as a read-only account, the deploy as `xero-mcp-deployer` and only from the `production` environment on main. No JSON key is stored.
-  - The deployer can roll the two services (as their runners), push images, and update the four secrets' settings.
+  - The deployer can roll the two services (as their runners), push images, and update the named secrets' settings. After its first keyless deploy it deletes its old JSON keys.
   - Neither account holds any IAM permission.
 
 `scripts/deploy-shared.sh` is retired; it now only points here.

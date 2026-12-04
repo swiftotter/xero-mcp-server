@@ -32,7 +32,7 @@ Goal: every teammate connects to the **shared** `xero-mcp` Cloud Run service fro
    printf "%s" "<XERO_CLIENT_SECRET>" | gcloud secrets create xero-app-secret --data-file=-
    ```
 
-4. **Set up the pipeline:** run `scripts/bootstrap-ci.sh` (it prints its commands; `--execute` runs them) as a person with IAM admin on the project. It creates the tofu state bucket, the CI accounts and their keyless sign-in, the runner accounts and every grant they hold, the custom roles and the read-only service's signing key, and prints the GitHub settings to apply. It is the only place IAM changes: CI can't. The Artifact Registry repo `xero-mcp` and the full service's `mcp-jwt-secret` predate it.
+4. **The pipeline's accounts and grants** are in [gcp-infrastructure](https://github.com/swiftotter/gcp-infrastructure/blob/main/internal-mcps-xero.tf): the tofu state bucket, the CI accounts and their keyless sign-in, the runner accounts and every grant they hold. Change them with a pull request there; its pipeline applies on merge. The first Deploy creates the read-only service and its signing key.
 
 5. **Deploy:** merge to `main`. The Deploy workflow applies `infra/` (both services and the secrets' metadata) with the built image. See README > Infrastructure.
 
@@ -102,4 +102,4 @@ Three GitHub Actions workflows ship in `.github/workflows/`:
 - **`plan.yml`**: every PR. `tofu fmt`/`validate` and the plan guard's tests without credentials, then `tofu plan` as the read-only plan account, posted as a comment.
 - **`deploy.yaml`**: push to `main` (or by hand with `image_tag`). Builds and pushes the image, then plans, guards and applies `infra/`, verifies and smoke-tests both services, and rolls back the image on failure.
 
-No stored GCP credential: both workflows that touch GCP sign in through Workload Identity Federation, set up by `scripts/bootstrap-ci.sh`, and read `GCP_WIF_PROVIDER`, `GCP_PLAN_SA` and `GCP_DEPLOYER_SA` from repository variables.
+No stored GCP credential: both workflows that touch GCP sign in through Workload Identity Federation, set up in gcp-infrastructure; the workflows name the provider and accounts directly.
