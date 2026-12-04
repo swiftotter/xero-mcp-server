@@ -1,55 +1,89 @@
 version: 2
+# One pull request per ecosystem: every entry has a version-update group and a
+# security-update group, both matching every dependency, and a 7-day cooldown so
+# a release has a week to be pulled or patched before it lands here. Security
+# advisories come from Dependabot's separate security pipeline; the cooldown
+# doesn't delay them.
 updates:
-  # JS dependencies. Slim config: one weekly grouped PR for non-major
-  # patches+minors per dependency-type, separate PRs only for major bumps
-  # (which usually break things and need review anyway). Security advisories
-  # fire from Dependabot's separate security pipeline and ignore this
-  # scheduling — they still open immediately.
+  # JS dependencies. CI's PR audit fails only on advisories a PR introduces
+  # (scripts/audit-new-advisories.mjs), so a grouped PR isn't blocked by an
+  # advisory that's already on main.
   - package-ecosystem: "npm"
     directory: "/"
     schedule:
       interval: "weekly"
       day: "monday"
     cooldown:
-      default-days: 3
+      default-days: 7
     open-pull-requests-limit: 5
     labels:
       - "dependencies"
     groups:
-      # Batch security advisories into one PR per run. This only groups
-      # advisories present in the SAME run; ones that land on different days
-      # still get one PR each, which is why CI's PR audit fails only on
-      # advisories a PR introduces (scripts/audit-new-advisories.mjs).
-      # (applies-to: security-updates is separate from the version-update
-      # groups below.)
-      security:
+      npm-security:
         applies-to: security-updates
         patterns: ["*"]
-      production-non-major:
-        dependency-type: "production"
-        update-types: ["patch", "minor"]
-      development-non-major:
-        dependency-type: "development"
-        update-types: ["patch", "minor"]
+      npm:
+        applies-to: version-updates
+        patterns: ["*"]
 
-  # Docker base image. Monthly is plenty — slim images don't churn often, and
-  # OS-level CVEs surface via GCP Container Analysis separately.
+  # Docker base image. OS-level CVEs also surface via GCP Container Analysis.
   - package-ecosystem: "docker"
     directory: "/"
     schedule:
       interval: "monthly"
+    cooldown:
+      default-days: 7
     labels:
       - "dependencies"
       - "docker"
+    groups:
+      docker-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      docker:
+        applies-to: version-updates
+        patterns: ["*"]
 
-  # GitHub Actions used in our workflows. Group them all — actions tend to
-  # bump in lockstep, no value in N separate PRs.
+  # GitHub Actions used in our workflows, pinned to commit SHAs (Dependabot
+  # bumps the SHA and its version comment together).
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
       interval: "monthly"
+    cooldown:
+      default-days: 7
     labels:
       - "ci"
     groups:
-      all-actions:
+      actions-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      actions:
+        applies-to: version-updates
+        patterns: ["*"]
+
+  # OpenTofu providers in infra/ (the lock file). A provider bump can change what
+  # `tofu apply` does on merge, but Dependabot's pull requests get NO plan: the
+  # Plan job can't sign in to GCP when Dependabot triggered the run, and a re-run
+  # keeps Dependabot as the actor. Before approving one, a person pushes a commit
+  # to its branch (`git commit --allow-empty -m "Plan" && git push`), so the Plan
+  # job runs as them, and reads that plan. /infra/ is security-owned (CODEOWNERS),
+  # so it can't merge without that review. The vulnerability manager never merges
+  # these: it only merges PRs that change nothing but package.json and
+  # package-lock.json.
+  - package-ecosystem: "terraform"
+    directory: "/infra"
+    schedule:
+      interval: "monthly"
+    cooldown:
+      default-days: 7
+    labels:
+      - "dependencies"
+      - "infra"
+    groups:
+      terraform-security:
+        applies-to: security-updates
+        patterns: ["*"]
+      terraform:
+        applies-to: version-updates
         patterns: ["*"]

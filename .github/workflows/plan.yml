@@ -1,0 +1,175 @@
+name: Plan
+
+# Shows, on every pull request, exactly what merging it would change in Google Cloud: a
+# `tofu plan` of infra/ against the image production runs now, checked by the plan guard
+# (.github/scripts/check-tofu-plan.mjs). Signs in as the read-only plan account, so it can
+# never change anything. Read the plan before approving.
+on:
+  pull_request:
+
+permissions: {}
+
+concurrency:
+  group: plan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  # No credentials: formatting, validity and the plan guard's own tests. Runs for every pull
+  # request, Dependabot's provider bumps included.
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 20
+      - name: Install OpenTofu 1.13.2 (checksum-pinned)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo tofu.tar.gz https://github.com/opentofu/opentofu/releases/download/v1.13.2/tofu_1.13.2_linux_amd64.tar.gz
+          echo "ac05d9952662c7db28dd57e93f0a68018837bfdf9342384ec0987977c16a9645  tofu.tar.gz" | sha256sum -c -
+          mkdir -p tofu-bin && tar -xzf tofu.tar.gz -C tofu-bin tofu && rm tofu.tar.gz
+          echo "$RUNNER_TEMP/tofu-bin" >> "$GITHUB_PATH"
+      - name: Source guard
+        run: node .github/scripts/check-tofu-plan.mjs --source infra
+      - run: tofu fmt -check -recursive
+        working-directory: infra
+      - run: tofu init -input=false -lockfile=readonly -backend=false
+        working-directory: infra
+      - run: tofu validate
+        working-directory: infra
+      - name: Plan guard tests
+        run: node scripts/verify-tofu-guard.mjs
+
+  plan:
+    # Fork and Dependabot pull requests get no sign-in token. A skipped job counts as passing.
+    # For a Dependabot provider bump, a person pushes a commit to its branch so this runs as
+    # them (see .github/dependabot.yml).
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write # keyless sign-in as the read-only plan account
+      pull-requests: write # the plan comment
+    defaults: { run: { working-directory: infra } }
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 20
+      # Before signing in: the plan runs infra/ with the plan account's credentials.
+      - name: Source guard
+        working-directory: .
+        run: node .github/scripts/check-tofu-plan.mjs --source infra
+      - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: projects/1074937591843/locations/global/workloadIdentityPools/github/providers/github
+          service_account: xero-mcp-tofu-plan@internal-mcps-496022.iam.gserviceaccount.com
+      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
+      # The plan account is made by gcp-infrastructure (internal-mcps-xero.tf). Until that has
+      # applied, Google answers "not found" for it: skip the plan with a notice instead of
+      # failing. Any other sign-in error still fails the job. The token itself is discarded.
+      - name: Check the plan account exists
+        id: signin
+        working-directory: .
+        run: |
+          if err=$(gcloud auth print-access-token 2>&1 >/dev/null); then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif grep -qiE 'Gaia id not found|NOT_FOUND' <<<"$err"; then
+            msg="The plan account xero-mcp-tofu-plan doesn't exist yet: gcp-infrastructure creates it. No plan until then."
+            echo "::notice::${msg}"
+            echo "${msg}" >> "$GITHUB_STEP_SUMMARY"
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "$err" >&2
+            exit 1
+          fi
+      - name: Install OpenTofu 1.13.2 (checksum-pinned)
+        if: steps.signin.outputs.ready == 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo tofu.tar.gz https://github.com/opentofu/opentofu/releases/download/v1.13.2/tofu_1.13.2_linux_amd64.tar.gz
+          echo "ac05d9952662c7db28dd57e93f0a68018837bfdf9342384ec0987977c16a9645  tofu.tar.gz" | sha256sum -c -
+          mkdir -p tofu-bin && tar -xzf tofu.tar.gz -C tofu-bin tofu && rm tofu.tar.gz
+          echo "$RUNNER_TEMP/tofu-bin" >> "$GITHUB_PATH"
+      - if: steps.signin.outputs.ready == 'true'
+        run: tofu init -input=false -lockfile=readonly -backend-config="bucket=internal-mcps-496022-xero-mcp-tofu-state"
+      - name: Plan (against the image production runs)
+        id: plan
+        if: steps.signin.outputs.ready == 'true'
+        run: |
+          # Without pipefail a failed plan piped through tee would pass.
+          set -o pipefail
+          shopt -s inherit_errexit
+          REGISTRY=us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server
+          IMAGE=$(gcloud run services describe xero-mcp --region us-central1 --format='value(spec.template.spec.containers[0].image)')
+          # xero-mcp-ro's own image when it runs one from the registry, so the plan shows no image
+          # change for it. Before its first deploy it doesn't exist, and the plan shows it being
+          # created with IMAGE. The plan account may read only this repo's services, not list
+          # the project's, so "not found" (or Google's 403 for a service it can't see yet) means
+          # absent; any other error fails the plan.
+          RO_IMAGE=""
+          if ro=$(gcloud run services describe xero-mcp-ro --region us-central1 \
+            --format='value(spec.template.spec.containers[0].image)' 2>"${RUNNER_TEMP}/ro.err"); then
+            RO_IMAGE="${ro}"
+          elif grep -qiE 'could not be found|NOT_FOUND|PERMISSION_DENIED' "${RUNNER_TEMP}/ro.err"; then
+            echo "xero-mcp-ro isn't visible yet (first deploy creates it)."
+          else
+            cat "${RUNNER_TEMP}/ro.err" >&2
+            exit 1
+          fi
+          [[ "${RO_IMAGE}" == "${REGISTRY}"[:@]* ]] || RO_IMAGE=""
+          tofu plan -input=false -lock=false -no-color -out=plan.out \
+            -var "image=${IMAGE}" -var "ro_image=${RO_IMAGE}" | tee plan.txt
+      - name: Plan guard
+        id: guard
+        if: steps.signin.outputs.ready == 'true'
+        run: |
+          set -o pipefail
+          tofu show -json plan.out > plan.json
+          node ../.github/scripts/check-tofu-plan.mjs plan.json | tee guard.txt
+      - name: Post the plan
+        if: always() && steps.plan.outcome != 'skipped'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          OUTCOME: ${{ steps.plan.outcome }}
+          GUARD: ${{ steps.guard.outcome }}
+        run: |
+          marker='<!-- tofu-plan -->'
+          summary=$(grep -E '^(Plan:|No changes\.)' plan.txt | tail -1 || true)
+          [ "$OUTCOME" = success ] || summary="**The plan failed.** See the run log."
+          {
+            echo "$marker"
+            echo "### tofu plan: ${summary:-no summary}"
+            echo
+            if [ "$GUARD" = success ]; then
+              echo "Plan guard: passed."
+            elif [ "$OUTCOME" = success ]; then
+              echo "**Plan guard: refused.**"
+              echo '```'
+              cat guard.txt 2>/dev/null || true
+              echo '```'
+            fi
+            echo
+            echo "<details><summary>Full plan</summary>"
+            echo
+            echo '```'
+            tail -c 60000 plan.txt
+            echo '```'
+            echo "</details>"
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" --paginate \
+            -q ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$marker\"))) | .id" | tail -1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -F body=@comment.md >/dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${PR}/comments" -F body=@comment.md >/dev/null
+          fi

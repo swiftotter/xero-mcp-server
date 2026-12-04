@@ -14,6 +14,11 @@ import {
 } from "../helpers/require-write-confirmation.js";
 import { coerceJsonishShape } from "../helpers/coerce-jsonish-args.js";
 import { requireClaudeAccount } from "../helpers/claude-account-gate.js";
+import {
+  READ_ONLY_TOOL_NAMES,
+  serverModeFromEnv,
+  type ServerMode,
+} from "../server-mode.js";
 
 function inferUpdateAction(name: string): WriteAction {
   if (name.startsWith("approve-")) return "approve";
@@ -91,7 +96,36 @@ const DELETE_ANNOTATIONS: ToolAnnotations = {
   openWorldHint: true,
 };
 
-export function ToolFactory(server: McpServer) {
+/**
+ * Read-only mode: register exactly READ_ONLY_TOOL_NAMES, all as read-only.
+ * Only the Get and List factories are even called, so no write tool object is
+ * built in this mode, and get-attachment (which writes a file) is excluded by
+ * name. A listed tool that can't be found is a startup error, not a quietly
+ * smaller tool set.
+ */
+function registerReadOnlyTools(server: McpServer): string[] {
+  const wanted = new Set(READ_ONLY_TOOL_NAMES);
+  const registered: string[] = [];
+  for (const tool of [...GetTools, ...ListTools].map((t) => t())) {
+    if (!wanted.has(tool.name)) continue;
+    register(server, tool, READ_ONLY_ANNOTATIONS);
+    registered.push(tool.name);
+  }
+  const missing = READ_ONLY_TOOL_NAMES.filter((n) => !registered.includes(n));
+  if (missing.length > 0) {
+    throw new Error(`read-only tools not found: ${missing.join(", ")}`);
+  }
+  return registered;
+}
+
+export function ToolFactory(
+  server: McpServer,
+  mode: ServerMode = serverModeFromEnv(),
+) {
+  if (mode === "ro") {
+    registerReadOnlyTools(server);
+    return;
+  }
 
   DeleteTools.map((tool) => tool())
     .map((tool) => gateWrite("delete", tool))

@@ -6,65 +6,38 @@ For the *user-facing* onboarding flow (what teammates do once the service is liv
 
 ## What's deployed today
 
-- **GCP project:** `internal-mcps-496022` (shared with other internal MCPs)
-- **Cloud Run service:** `xero-mcp` (region `us-central1`)
-- **Public URL:** `https://xero-mcp-1074937591843.us-central1.run.app`
-  - MCP endpoint: `<URL>/mcp` (advertised via `/.well-known/oauth-protected-resource/mcp`)
-  - OAuth discovery: `<URL>/.well-known/oauth-authorization-server`
-  - Status: `<URL>/status` (open; `/healthz` is reserved by Cloud Run's frontend and 404s)
-- **Container image:** `us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server:latest` (Artifact Registry repo: `xero-mcp`)
-- **Runner SA:** `xero-mcp-runner@internal-mcps-496022.iam.gserviceaccount.com`
-  - Has `roles/secretmanager.secretAccessor` on `xero-app-id`, `xero-app-secret`, `mcp-jwt-secret`
-  - Has `roles/secretmanager.admin` at project level (unconditional — needed to create per-user `xero-refresh-token-<sub>` secrets on the fly when teammates OAuth in)
-- **Deployer SA:** `xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com`
-  - JSON key stored as GitHub repo secret `GCP_SA_KEY` on `swiftotter/xero-mcp-server`
-  - Has `cloudbuild.builds.editor`, `artifactregistry.writer`, `run.admin`, `logging.viewer`, plus `iam.serviceAccountUser` on the runner SA
+Everything below is declared in [`infra/`](../infra/) (OpenTofu) and applied by the Deploy workflow; read it there for the exact settings. Don't change any of it with `gcloud`: the next deploy reverts it.
+
+- **GCP project:** `internal-mcps-496022` (shared with other internal MCPs), region `us-central1`
+- **Cloud Run services**, same image:
+  - `xero-mcp`: all tools. `https://xero-mcp-1074937591843.us-central1.run.app`. 1 instance always (min = max = 1), 2Gi, runs as `xero-mcp-runner`.
+  - `xero-mcp-ro`: `READ_ONLY=1`, 8 read-only tools, allowlisted sign-in. `https://xero-mcp-ro-1074937591843.us-central1.run.app`. 0 to 1 instances, 1Gi, runs as `xero-ro-mcp-runner`.
+  - On each: MCP endpoint `<URL>/mcp`, OAuth discovery `<URL>/.well-known/oauth-authorization-server`, status `<URL>/status` (`/healthz` is reserved by Cloud Run's frontend and 404s).
+- **Container image:** `us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server`, deployed by digest.
+- **Runner accounts and grants** ([gcp-infrastructure](https://github.com/swiftotter/gcp-infrastructure/blob/main/internal-mcps-xero.tf); this repo's CI can't change IAM):
+  - Each reads `xero-app-id`, `xero-app-secret` and its own signing key (`mcp-jwt-secret` or `xero-ro-mcp-jwt-secret`), never the other's.
+  - Each administers only its own per-user refresh-token secrets (`xero-refresh-token-` or `xero-ro-refresh-token-`) and reads only its own revocation secrets (`mcp-revoke-xero-` or `mcp-revoke-xero-ro-`), by project-number name conditions. Both may create secrets (a custom role holding only `secretmanager.secrets.create`).
+  - `xero-mcp-runner`'s old unconditional `roles/secretmanager.admin` on the whole project (from `deploy-shared.sh`) is removed there, after the conditional grants are in place.
+  - Anyone may invoke both services (`allUsers` run.invoker); each is an OAuth server and checks its own tokens.
+- **CI accounts** (gcp-infrastructure), both keyless through Workload Identity Federation:
+  - `xero-mcp-tofu-plan`: read-only; plans every pull request.
+  - `xero-mcp-deployer`: applies `infra/`; only from the `production` environment on `main`. It can roll the two services as their runners, push images and update the named secrets' settings. It holds no IAM permission.
 - **Secrets in Secret Manager:**
-  - `xero-app-id`, `xero-app-secret` — the SwiftOtter Web app credentials from developer.xero.com (one app, shared)
-  - `mcp-jwt-secret` — HS256 signing key for the JWTs the server issues to Claude
-  - `xero-refresh-token-<xero_userid>` — per-user; created automatically the first time a teammate completes OAuth
+  - `xero-app-id`, `xero-app-secret`: the SwiftOtter Web app credentials from developer.xero.com (one app, both services)
+  - `mcp-jwt-secret`, `xero-ro-mcp-jwt-secret`: HS256 signing keys for the tokens each service issues
+  - `xero-refresh-token-<xero_userid>`, `xero-ro-refresh-token-<xero_userid>`: per user; created on first sign-in
+  - `mcp-revoke-xero-<xero_userid>`, `mcp-revoke-xero-ro-<xero_userid>`: per user, written by an operator to revoke (README > Revoking a user)
 - **Xero Web app:** "SwiftOtter MCP Web" at developer.xero.com
-  - Redirect URI: `https://xero-mcp-1074937591843.us-central1.run.app/callback`
+  - Redirect URIs: `https://xero-mcp-1074937591843.us-central1.run.app/callback` and `https://xero-mcp-ro-1074937591843.us-central1.run.app/callback`
   - Granular accounting scopes only (see [granular scopes FAQ](https://developer.xero.com/faq/granular-scopes))
-- **Cloud Run knobs:** `min-instances=1` (prevents cold-start state loss), `max-instances=4`, `concurrency=80`, 1 vCPU, 1Gi memory, 3600 s timeout
-- **GitHub Actions:** `.github/workflows/ci.yaml` runs on PRs (lint + build + Docker smoke). `.github/workflows/deploy.yaml` runs on push to `main` (Cloud Build + `gcloud run services update`).
 
 ## Deploying an update
 
-**The happy path (CI):**
-1. Open a PR. CI lints + builds + Docker-smoke-tests the image.
-2. Squash-merge into `main`.
-3. `deploy.yaml` fires automatically: Cloud Build pushes a new image tagged with the commit SHA, retags as `:latest`, runs `gcloud run services update xero-mcp --image=...:latest`. The service rolls in seconds.
+1. Open a PR. CI lints, builds, runs every verify script and smoke-tests the image. The Plan workflow comments the `tofu plan` the merge would apply; read it.
+2. Merge into `main`.
+3. Deploy builds and pushes the image, plans `infra/` with its digest, runs the plan guard, applies, verifies both services serve the new digest at 100%, and smoke-tests both. If a smoke fails, it rolls each service back to the image it last ran.
 
-**Caveat:** the workflows are pinned to `runs-on: [self-hosted, Linux, X64]`. If `swiftotter/xero-mcp-server` isn't in the SwiftOtter self-hosted runner group, the runs sit queued. Either get the repo added to the runner group or temporarily change the workflows to `runs-on: ubuntu-latest`.
-
-**The manual path** (when CI isn't ready or you need to ship hot):
-
-```bash
-# From the repo root, on a clean tree of what you want to ship
-gcloud builds submit \
-  --project=internal-mcps-496022 \
-  --tag=us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server:$(git rev-parse --short HEAD) \
-  --machine-type=e2-medium \
-  .
-
-# Retag as :latest
-gcloud artifacts docker tags add \
-  us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server:$(git rev-parse --short HEAD) \
-  us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server:latest \
-  --project=internal-mcps-496022
-
-# Roll the service to the new image
-gcloud run services update xero-mcp \
-  --project=internal-mcps-496022 --region=us-central1 \
-  --image=us-central1-docker.pkg.dev/internal-mcps-496022/xero-mcp/server:latest
-
-# Verify
-curl -sS https://xero-mcp-1074937591843.us-central1.run.app/.well-known/oauth-authorization-server | jq .
-curl -sS https://xero-mcp-1074937591843.us-central1.run.app/status
-```
-
-The first deploy in a clean project uses `scripts/deploy-shared.sh` (it also provisions the runner-SA bindings and the `mcp-jwt-secret`). After that, the manual path above or the GitHub Actions workflow are enough.
+To redeploy or roll back to an image that already exists, run the Deploy workflow by hand on `main` with `image_tag`. That moves `xero-mcp` only; `xero-mcp-ro` stays on the image it runs. There is no manual `gcloud` deploy path.
 
 ## Verifying a deploy worked
 
@@ -100,6 +73,8 @@ curl -sS -X POST $URL/mcp \
 # Expect: HTTP 200, SSE chunk containing `serverInfo: { name: "Xero MCP Server" }`
 ```
 
+For `xero-mcp-ro`, run the smoke with `SMOKE_EXPECT_READ_ONLY=1` (it also checks the read-only scope request), and mint the token with `MCP_RO_JWT_SECRET`'s secret `xero-ro-mcp-jwt-secret`, a `mode: "ro"` claim and a `xero-ro-refresh-token-` subject. Note the hand-minted token is subject to revocation like any other.
+
 If both are green, the new revision is healthy and Claude Desktop traffic will work.
 
 ## Rotating credentials
@@ -118,6 +93,7 @@ If both are green, the new revision is healthy and Claude Desktop traffic will w
   gcloud run services update xero-mcp --project=internal-mcps-496022 --region=us-central1
   ```
   All current Claude sessions stay valid (JWT signing key unchanged); but in-flight Xero token refreshes will fail until users re-authorize.
+- **Read-only signing key (`xero-ro-mcp-jwt-secret`).** Same as above, with that secret name and service `xero-mcp-ro`. Signs out every read-only session only.
 - **Per-user refresh token (`xero-refresh-token-<sub>`).** Don't rotate by hand. Either the user re-runs the OAuth flow (Settings → Connectors → remove + add) or you delete their secret and they re-authorize on next use.
 
 ## Offboarding a teammate
@@ -129,13 +105,15 @@ SUB=<their-xero-userid>
 gcloud secrets delete "xero-refresh-token-${SUB}" --project=internal-mcps-496022
 ```
 
-Their JWT access token continues to work until it expires (max 1 hour). The next refresh tries to read the now-deleted secret, fails, and Claude Desktop has to re-authorize — at which point Xero rejects them (assuming you also revoked their Xero org access, which is the real source of truth).
+To end their sessions now rather than when the access token expires (up to 1 hour), also revoke them: see README > Revoking a user. That refuses every token issued to them before the revocation within 60 seconds, on `/mcp` as well as on refresh. For `xero-mcp-ro`, use the `xero-ro-refresh-token-` and `mcp-revoke-xero-ro-` names, and remove them from `ro_allowed_emails` / `ro_allowed_xero_user_ids` in `infra/variables.tf` by PR. The read-only service re-checks that list on every refresh and `/mcp` call, so the PR alone also ends their access once it deploys.
+
+Without a revocation their access token keeps working until it expires. The next refresh tries to read the deleted secret, fails, and Claude Desktop has to re-authorize, at which point Xero rejects them (assuming you also revoked their Xero org access, which is the real source of truth).
 
 ## Troubleshooting (failures we've actually hit)
 
 | Symptom | Root cause | Fix |
 |---|---|---|
-| `gcloud run deploy` succeeds but Cloud Run reports "container failed to start and listen on PORT=8080" | Two-step deploy script set `PUBLIC_URL=__placeholder__`; entrypoint called `new URL(publicUrl)` which threw | `deploy-shared.sh` now computes the deterministic Cloud Run URL `https://<service>-<project-number>.<region>.run.app` up-front and passes it as `PUBLIC_URL` on first deploy |
+| `gcloud run deploy` succeeds but Cloud Run reports "container failed to start and listen on PORT=8080" | Two-step deploy script set `PUBLIC_URL=__placeholder__`; entrypoint called `new URL(publicUrl)` which threw | `infra/main.tf` sets `PUBLIC_URL` to the deterministic Cloud Run URL `https://<service>-<project-number>.<region>.run.app` |
 | `/healthz` returns Google-branded 404 | Cloud Run's HTTP frontend reserves the `/healthz` path before requests reach the container | Hit `/status` instead |
 | Claude shows `McpEndpointNotFound: no MCP server was found at the provided URL` after OAuth | Server's resource URL wasn't advertised, so Claude POSTed to `/` | Set `resourceServerUrl: <URL>/mcp` on `mcpAuthRouter`; advertised at `/.well-known/oauth-protected-resource/mcp` |
 | Every MCP call returns `{"error":"server_error","error_description":"Internal Server Error"}` | JWT signature verification rejected because the env var has a trailing newline | `.trim()` `MCP_JWT_SECRET`, `XERO_APP_CLIENT_ID`, `XERO_APP_CLIENT_SECRET` at startup. Existing tokens invalidated — users re-add the connector once |
@@ -162,15 +140,18 @@ Or hit the Cloud Console Log Explorer with the filter `resource.type="cloud_run_
 
 ## Cost
 
-At SwiftOtter's scale (~20 teammates, sporadic MCP usage), Cloud Run + Cloud Build + Artifact Registry + Secret Manager comes to **single-digit dollars per month**. `min-instances=1` is the biggest line item (one always-on vCPU + 1Gi memory ≈ $10–15/mo); the rest is rounding.
+At SwiftOtter's scale (~20 teammates, sporadic MCP usage), Cloud Run + Cloud Build + Artifact Registry + Secret Manager comes to **single-digit dollars per month**. `xero-mcp`'s `min-instances=1` is the biggest line item (one always-on vCPU + 2Gi memory); `xero-mcp-ro` scales to zero when idle. The rest is rounding.
 
 ## Files
 
 - `Dockerfile` — multi-stage build, final stage runs `node /app/dist/cloud-run-entrypoint.js`
 - `src/cloud-run-entrypoint.ts` — Express wiring; mounts OAuth + MCP routers, CORS, `/status`, `/favicon.ico`
-- `src/oauth-server.ts` — OAuth 2.1 authorization server: `/authorize` (chains to Xero), `/callback`, `/token`, `/register`, JWT issue/verify
+- `src/oauth-server.ts` — OAuth 2.1 authorization server: `/authorize` (consent page, then Xero), `/callback`, `/token`, `/register`, JWT issue/verify
 - `src/mcp-handler.ts` — JWT-gated `/mcp` Streamable HTTP transport with per-session stdio children
 - `src/clients/auth/authorization-code-xero-client.ts` — runtime Xero refresh-token grant, used inside the per-session child
-- `scripts/deploy-shared.sh` — first-time + idempotent deploy of the shared service
+- `infra/` — OpenTofu for both services and the named secrets' metadata (no IAM)
+- gcp-infrastructure `internal-mcps-xero.tf` — every IAM grant and account (runners' grants, invokers, CI accounts, keyless sign-in, state bucket); applied by its pipeline
+- `.github/scripts/check-tofu-plan.mjs` — the source guard (before sign-in) and plan guard (before apply): no IAM in `infra/`
+- `src/consent.ts`, `src/revocation.ts`, `src/server-mode.ts` — consent page, revocation check, read-only mode
 - `scripts/README-onboarding.md` — admin runbook (one-time GCP setup + per-user onboarding)
-- `.github/workflows/{ci,deploy}.yaml` — CI / deploy automation
+- `.github/workflows/{ci,plan,deploy}.yaml` — CI, the PR plan, and deploy

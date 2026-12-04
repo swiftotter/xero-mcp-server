@@ -18,10 +18,18 @@
 //                                ephemeral host port.
 //   SMOKE_EXPECT_XERO_CLIENT_ID  If set, the /authorize redirect must carry
 //                                exactly this Xero client_id.
+//   SMOKE_EXPECT_READ_ONLY=1     The service is xero-mcp-ro: Xero must be asked
+//                                for exactly the read-only scopes.
+//   SMOKE_REQUIRE_CONSENT=1      /authorize must show the consent page first.
+//                                Off by default so a rollback to an image from
+//                                before the consent page still passes.
 //
-// Side effects on the live service: one in-memory client registration and one
-// pending authorize state (expires in 10 min). Both are well inside the SDK's
-// rate limits.
+// /authorize now shows this server's consent page; the smoke approves it the
+// way a browser would (CSRF cookie + form) and then checks the Xero redirect.
+//
+// Side effects on the live service: one in-memory client registration, one
+// pending consent and one pending authorize state (both expire in 10 min). All
+// well inside the SDK's rate limits.
 
 import { createHash, randomBytes } from "node:crypto";
 import { fileURLToPath } from "node:url";
@@ -30,6 +38,28 @@ import { setTimeout as sleep } from "node:timers/promises";
 const XERO_AUTHORIZE_URL = "https://login.xero.com/identity/connect/authorize";
 const LOOPBACK_REDIRECT = "http://127.0.0.1:9/callback";
 const REQUEST_TIMEOUT_MS = 20_000;
+const READ_ONLY_SCOPES = [
+  "openid",
+  "profile",
+  "email",
+  "offline_access",
+  "accounting.contacts.read",
+  "accounting.settings.read",
+  "accounting.invoices.read",
+  "accounting.manualjournals.read",
+  "accounting.reports.balancesheet.read",
+];
+
+// name=value pairs from a response's Set-Cookie headers, ready for a Cookie header.
+function cookiesFrom(res) {
+  const all = typeof res.headers.getSetCookie === "function" ? res.headers.getSetCookie() : [];
+  return all.map((c) => c.split(";")[0]).filter((c) => !c.endsWith("="));
+}
+
+function hiddenField(html, name) {
+  const m = html.match(new RegExp(`name="${name}" value="([^"]*)"`));
+  return m ? m[1] : undefined;
+}
 
 function base64url(buf) {
   return buf.toString("base64").replace(/=/g, "").replace(/\+/g, "-").replace(/\//g, "_");
@@ -77,6 +107,8 @@ export async function runSmoke({
   baseUrl,
   publicUrl = baseUrl,
   expectXeroClientId,
+  expectReadOnly = false,
+  requireConsent = false,
   statusAttempts = 6,
   statusDelayMs = 5_000,
 } = {}) {
@@ -192,11 +224,33 @@ export async function runSmoke({
     );
     url.searchParams.set("code_challenge_method", "S256");
     url.searchParams.set("state", "deploy-smoke");
-    const res = await request(url);
+    let res = await request(url);
+    const problems = [];
+    if (res.status === 200) {
+      // The consent page. Approve it as a browser would: the CSRF cookie it set
+      // plus the form's hidden fields, POSTed back to /consent.
+      const html = await res.text();
+      const csp = res.headers.get("content-security-policy") ?? "";
+      if (!/frame-ancestors 'none'/.test(csp)) problems.push("consent page allows framing");
+      if (!html.includes(clientId)) problems.push("consent page does not name the client_id");
+      if (!html.includes(LOOPBACK_REDIRECT)) problems.push("consent page does not show the redirect_uri");
+      const consentId = hiddenField(html, "consent_id");
+      const csrf = hiddenField(html, "csrf");
+      if (!consentId || !csrf) return `consent page has no form fields; ${problems.join("; ")}`;
+      res = await request(`${base}/consent`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/x-www-form-urlencoded",
+          Cookie: cookiesFrom(res).join("; "),
+        },
+        body: new URLSearchParams({ consent_id: consentId, csrf, decision: "approve" }).toString(),
+      });
+    } else if (requireConsent) {
+      return `HTTP ${res.status}: expected the consent page before the redirect to Xero`;
+    }
     const location = res.headers.get("location") ?? "";
     if (res.status !== 302 || !location) return `HTTP ${res.status} location=${location || "(none)"}`;
     const xero = new URL(location);
-    const problems = [];
     if (`${xero.origin}${xero.pathname}` !== XERO_AUTHORIZE_URL) problems.push(`redirects to ${xero.origin}${xero.pathname}`);
     const xeroClientId = xero.searchParams.get("client_id") ?? "";
     // The app id is mounted from Secret Manager, which keeps a trailing newline
@@ -210,6 +264,12 @@ export async function runSmoke({
       problems.push("scope lacks offline_access");
     }
     if (xero.searchParams.get("code_challenge_method") !== "S256") problems.push("no S256 PKCE to Xero");
+    if (expectReadOnly) {
+      const asked = (xero.searchParams.get("scope") ?? "").split(" ").filter(Boolean).sort();
+      if (asked.join(" ") !== [...READ_ONLY_SCOPES].sort().join(" ")) {
+        problems.push(`read-only service asked Xero for: ${asked.join(" ")}`);
+      }
+    }
     if (problems.length) return problems.join("; ");
   });
 
@@ -240,6 +300,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     baseUrl,
     publicUrl: process.env.SMOKE_PUBLIC_URL || baseUrl,
     expectXeroClientId: process.env.SMOKE_EXPECT_XERO_CLIENT_ID || undefined,
+    expectReadOnly: process.env.SMOKE_EXPECT_READ_ONLY === "1",
+    requireConsent: process.env.SMOKE_REQUIRE_CONSENT === "1",
   });
   process.exit(report(checks) ? 0 : 1);
 }

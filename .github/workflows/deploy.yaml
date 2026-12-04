@@ -1,5 +1,11 @@
 name: Deploy
 
+# Runs on merge to main. Builds the image, then `tofu apply` sets both Cloud Run services
+# (xero-mcp and the read-only xero-mcp-ro) and their secrets' metadata to exactly what infra/
+# says, running that image. No IAM: every grant lives in gcp-infrastructure (internal-mcps-xero.tf).
+# Then it smokes both and rolls back on failure.
+# Signs in keylessly (Workload Identity Federation) as the deploy account, which only jobs in
+# this repo's `production` environment on main can do.
 on:
   push:
     branches: [main]
@@ -14,10 +20,11 @@ concurrency:
   group: deploy-xero-mcp
   cancel-in-progress: false
 
-# Least privilege for the workflow token: only repo read is needed (checkout +
-# step summaries). GCP access comes from the SA credential, not GITHUB_TOKEN.
+# Least privilege for the workflow token: repo read, plus the OIDC token the keyless GCP
+# sign-in exchanges. No stored GCP credential exists any more.
 permissions:
   contents: read
+  id-token: write
 
 env:
   GCP_PROJECT: internal-mcps-496022
@@ -25,18 +32,13 @@ env:
   ARTIFACT_REPO: xero-mcp
   IMAGE_NAME: server
   SERVICE_NAME: xero-mcp
+  RO_SERVICE_NAME: xero-mcp-ro
+  TOFU_STATE_BUCKET: internal-mcps-496022-xero-mcp-tofu-state
 
-# SECURITY: both deploy jobs read secrets.GCP_SA_KEY (a long-lived SA JSON key).
-# Repo-level secrets are readable by a workflow on ANY branch, so anyone who can
-# push a branch could add a workflow that exfiltrates the key or deploys a
-# backdoored image — bypassing the merge-to-main gate. Binding the jobs to the
-# `production` GitHub Environment lets that exposure be closed in repo settings:
-#   1. Settings > Environments > production: add a deployment-branch rule
-#      limiting it to `main` (and, ideally, required reviewers).
-#   2. Move GCP_SA_KEY from a repo secret to a `production` environment secret.
-#   3. Better still, replace the static key with keyless Workload Identity
-#      Federation (google-github-actions/auth with workload_identity_provider)
-#      scoped to repo:swiftotter/xero-mcp-server:ref:refs/heads/main.
+# SECURITY: no stored credential. Each job exchanges its GitHub OIDC token for a short-lived
+# token as the deploy account. GCP accepts that exchange only for this repo (by numeric id),
+# the `production` environment and refs/heads/main, so a workflow on any other branch can't
+# sign in even if it names the environment.
 jobs:
   build-and-push:
     name: Build & push image
@@ -48,17 +50,18 @@ jobs:
       digest: ${{ steps.push.outputs.digest || steps.existing.outputs.digest }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - name: Authenticate to GCP
-        uses: google-github-actions/auth@v2
+      - name: Authenticate to GCP (keyless)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: projects/1074937591843/locations/global/workloadIdentityPools/github/providers/github
+          service_account: xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com
 
       - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
       - name: Resolve image tag
         id: image-ref
@@ -145,7 +148,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
   rollout:
-    name: Roll out the shared xero-mcp service
+    name: Apply infra/ and roll out xero-mcp and xero-mcp-ro
     needs: build-and-push
     runs-on: ubuntu-latest
     # Room for a rollback: two rollouts plus two smoke runs. A timeout mid-smoke
@@ -165,67 +168,151 @@ jobs:
         with:
           node-version: 20
 
-      - name: Authenticate to GCP
-        uses: google-github-actions/auth@v2
+      # Before any credential exists in this job: `tofu plan` runs infra/ with the deployer's
+      # credentials, so infra/ may use the google provider only, and no data source, module or
+      # file-reading function that could print them (.github/scripts/check-tofu-plan.mjs).
+      - name: Source guard
+        run: node .github/scripts/check-tofu-plan.mjs --source infra
+
+      - name: Authenticate to GCP (keyless)
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          workload_identity_provider: projects/1074937591843/locations/global/workloadIdentityPools/github/providers/github
+          service_account: xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com
 
       - name: Set up gcloud
-        uses: google-github-actions/setup-gcloud@v2
+        uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3.0.1
 
-      # What to roll back to if the smoke test fails: the digest-pinned image of
-      # the revision serving right now. A failed lookup fails the job BEFORE the
-      # update — never deploy without a rollback target, since a silently empty
-      # one would skip the rollback and leave a bad deploy live.
-      - name: Record the currently serving image
+      - name: Install OpenTofu 1.13.2 (checksum-pinned)
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLo tofu.tar.gz https://github.com/opentofu/opentofu/releases/download/v1.13.2/tofu_1.13.2_linux_amd64.tar.gz
+          echo "ac05d9952662c7db28dd57e93f0a68018837bfdf9342384ec0987977c16a9645  tofu.tar.gz" | sha256sum -c -
+          mkdir -p tofu-bin && tar -xzf tofu.tar.gz -C tofu-bin tofu && rm tofu.tar.gz
+          echo "$RUNNER_TEMP/tofu-bin" >> "$GITHUB_PATH"
+
+      - name: Init infrastructure
+        working-directory: infra
+        run: tofu init -input=false -lockfile=readonly -backend-config="bucket=${TOFU_STATE_BUCKET}"
+
+      # xero-mcp-ro's signing key: created once, with a value generated here and piped
+      # straight into Secret Manager (never printed, never in state or on a command line).
+      # Idempotent: an existing key is left alone. Before the apply, which mounts it.
+      - name: Ensure xero-mcp-ro's signing key
+        env:
+          SECRET: xero-ro-mcp-jwt-secret
+        run: |
+          set -o pipefail
+          if ! gcloud secrets describe "$SECRET" --project="${GCP_PROJECT}" >/dev/null 2>&1; then
+            gcloud secrets create "$SECRET" --project="${GCP_PROJECT}" --replication-policy=automatic
+          fi
+          versions=$(gcloud secrets versions list "$SECRET" --project="${GCP_PROJECT}" --filter='state=ENABLED' --format='value(name)')
+          if [ -z "$versions" ]; then
+            openssl rand -hex 64 | gcloud secrets versions add "$SECRET" --project="${GCP_PROJECT}" --data-file=- >/dev/null
+            echo "Generated the first signing key."
+          else
+            echo "Signing key exists."
+          fi
+
+      # What to roll back to if the smoke test fails: for EACH service, the image of
+      # the revision serving it right now, so each goes back to what it last ran.
+      # xero-mcp needs one: a failed lookup fails the job BEFORE the update, since a
+      # silently empty target would skip the rollback and leave a bad deploy live.
+      # xero-mcp-ro may not exist yet (its first deploy creates it); then its rollback
+      # is skipped.
+      - name: Record the currently serving images
         id: prev
         run: |
-          # The revision taking the most traffic, not latestReadyRevisionName:
-          # those differ if someone pinned traffic by hand.
-          SERVICE_JSON=$(gcloud run services describe "${SERVICE_NAME}" \
-            --project="${GCP_PROJECT}" \
-            --region="${GCP_REGION}" \
-            --format=json)
-          PREV_REVISION=$(jq -r '[.status.traffic[]? | select(.revisionName != null)] | max_by(.percent) | .revisionName // empty' <<<"${SERVICE_JSON}")
-          PREV_IMAGE=""
-          if [ -n "${PREV_REVISION}" ]; then
-            PREV_IMAGE=$(gcloud run revisions describe "${PREV_REVISION}" \
-              --project="${GCP_PROJECT}" \
-              --region="${GCP_REGION}" \
-              --format="value(spec.containers[0].image)")
+          # A failed gcloud inside serving_image must fail the step, not yield an empty image.
+          set -o pipefail
+          shopt -s inherit_errexit
+          REGISTRY="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${IMAGE_NAME}"
+          serving_image() {
+            # The revision taking the most traffic, not latestReadyRevisionName:
+            # those differ if someone pinned traffic by hand.
+            local json rev img=""
+            json=$(gcloud run services describe "$1" --project="${GCP_PROJECT}" --region="${GCP_REGION}" --format=json)
+            rev=$(jq -r '[.status.traffic[]? | select(.revisionName != null)] | max_by(.percent) | .revisionName // empty' <<<"${json}")
+            if [ -n "${rev}" ]; then
+              img=$(gcloud run revisions describe "${rev}" --project="${GCP_PROJECT}" --region="${GCP_REGION}" \
+                --format="value(spec.containers[0].image)")
+            fi
+            # tofu takes the image by registry path; a revision reports it as path@digest or path:tag.
+            if [ -n "${img}" ] && [[ "${img}" != "${REGISTRY}"[:@]* ]]; then
+              echo "::warning::$1 serves ${img}, which is not from ${REGISTRY}; it has no rollback target." >&2
+              img=""
+            fi
+            echo "$1 currently serving: ${rev:-none} ${img:-none}" >&2
+            printf '%s' "${img}"
+          }
+          PREV_IMAGE=$(serving_image "${SERVICE_NAME}")
+          PREV_RO_IMAGE=""
+          if gcloud run services list --project="${GCP_PROJECT}" --region="${GCP_REGION}" \
+            --filter="metadata.name=${RO_SERVICE_NAME}" --format='value(metadata.name)' | grep -qx "${RO_SERVICE_NAME}"; then
+            PREV_RO_IMAGE=$(serving_image "${RO_SERVICE_NAME}")
           fi
           if [ -z "${PREV_IMAGE}" ]; then
-            echo "::warning::No serving revision found; this deploy has no rollback target."
+            echo "::warning::${SERVICE_NAME} has no serving revision; this deploy has no rollback target."
           fi
-          echo "Currently serving: ${PREV_REVISION:-none} ${PREV_IMAGE}"
+          if [ -z "${PREV_RO_IMAGE}" ]; then
+            echo "::warning::${RO_SERVICE_NAME} has no earlier image of its own; a rollback would leave it on the new image."
+          fi
           {
-            echo "revision=${PREV_REVISION}"
             echo "image=${PREV_IMAGE}"
+            echo "ro_image=${PREV_RO_IMAGE}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Update Cloud Run service to new image
+      # Plan, refuse anything the plan guard refuses, then apply exactly that plan. The image is
+      # deployed by digest: exactly what the build job pushed.
+      # A manual run with image_tag (a rollback of xero-mcp) leaves xero-mcp-ro on the image it
+      # runs now: an older tag may predate read-only mode, and xero-mcp-ro would not start on it.
+      # With no image of its own yet, xero-mcp-ro takes the given image, with a warning.
+      - name: Apply infra/ with the new image
         id: update
+        working-directory: infra
         env:
-          IMAGE: ${{ needs.build-and-push.outputs.image }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          INPUT_TAG: ${{ inputs.image_tag }}
+          PREV_RO_IMAGE: ${{ steps.prev.outputs.ro_image }}
         run: |
-          gcloud run services update "${SERVICE_NAME}" \
-            --project="${GCP_PROJECT}" \
-            --region="${GCP_REGION}" \
-            --image="${IMAGE}" \
-            --quiet
+          set -o pipefail
+          IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${IMAGE_NAME}@${DIGEST}"
+          RO_IMAGE="${IMAGE}"
+          if [ -n "${INPUT_TAG}" ]; then
+            if [ -n "${PREV_RO_IMAGE}" ]; then
+              RO_IMAGE="${PREV_RO_IMAGE}"
+              echo "::notice::image_tag given: only ${SERVICE_NAME} moves; ${RO_SERVICE_NAME} stays on ${PREV_RO_IMAGE}."
+            else
+              echo "::warning::image_tag given, but ${RO_SERVICE_NAME} has no image of its own yet; it moves to ${IMAGE} too."
+            fi
+          fi
+          echo "ro_image=${RO_IMAGE}" >> "$GITHUB_OUTPUT"
+          tofu plan -input=false -no-color -out=plan.out -var "image=${IMAGE}" -var "ro_image=${RO_IMAGE}"
+          tofu show -json plan.out > plan.json
+          node ../.github/scripts/check-tofu-plan.mjs plan.json
+          tofu apply -input=false -no-color plan.out
 
       - name: Verify rollout
         id: verify
         env:
-          EXPECTED_IMAGE: ${{ needs.build-and-push.outputs.image }}
-          EXPECTED_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          NEW_IMAGE: ${{ needs.build-and-push.outputs.image }}
+          NEW_DIGEST: ${{ needs.build-and-push.outputs.digest }}
+          RO_IMAGE: ${{ steps.update.outputs.ro_image }}
         run: |
-          SERVICE_JSON=$(gcloud run services describe "${SERVICE_NAME}" \
+          for SVC in "${SERVICE_NAME}" "${RO_SERVICE_NAME}"; do
+          # xero-mcp always runs the new image; xero-mcp-ro runs what the apply gave it.
+          EXPECTED_IMAGE="${NEW_IMAGE}"
+          EXPECTED_DIGEST="${NEW_DIGEST}"
+          if [ "${SVC}" = "${RO_SERVICE_NAME}" ] && [[ "${RO_IMAGE}" != *"@${NEW_DIGEST}" ]]; then
+            EXPECTED_IMAGE="${RO_IMAGE}"
+            EXPECTED_DIGEST="${RO_IMAGE##*@}"
+          fi
+          SERVICE_JSON=$(gcloud run services describe "${SVC}" \
             --project="${GCP_PROJECT}" \
             --region="${GCP_REGION}" \
             --format=json)
           LATEST_REVISION=$(jq -r '.status.latestReadyRevisionName' <<<"${SERVICE_JSON}")
-          # The URL the service advertises (its PUBLIC_URL, set by scripts/deploy-shared.sh), not status.url:
+          # The URL the service advertises (its PUBLIC_URL, set in infra/main.tf), not status.url:
           # Cloud Run gives a service two valid URLs, and the smoke test checks the OAuth metadata names this one.
           SERVICE_URL=$(jq -r '((.spec.template.spec.containers[0].env // []) | map(select(.name == "PUBLIC_URL")) | .[0].value) // .status.url' <<<"${SERVICE_JSON}")
           PERCENT=$(jq -r --arg rev "${LATEST_REVISION}" \
@@ -240,7 +327,7 @@ jobs:
           # job (docker inspect / registry list) — the deploy SA cannot call
           # `gcloud artifacts docker images describe` here.
           LIVE_DIGEST="${LIVE_IMAGE##*@}"
-          echo "Latest ready revision: ${LATEST_REVISION}"
+          echo "${SVC} latest ready revision: ${LATEST_REVISION}"
           echo "Revision image: ${LIVE_IMAGE}"
           echo "Expected digest: ${EXPECTED_DIGEST}"
           echo "Traffic to revision: ${PERCENT}%"
@@ -252,51 +339,103 @@ jobs:
             echo "::error::Latest ready revision is serving ${PERCENT}% of traffic, expected 100%"
             exit 1
           fi
-          echo "url=${SERVICE_URL}" >> "$GITHUB_OUTPUT"
+          if [ "${SVC}" = "${SERVICE_NAME}" ]; then
+            echo "url=${SERVICE_URL}" >> "$GITHUB_OUTPUT"
+          else
+            echo "ro_url=${SERVICE_URL}" >> "$GITHUB_OUTPUT"
+          fi
+          done
 
       # /status alone proves only that Express started. Security updates
       # auto-merge and deploy with nobody watching, so drive the public surface a
       # dependency bump can break: OAuth metadata, /register, /authorize -> Xero,
       # the JWT verifier on /mcp, /callback. No credentials; never reaches Xero.
-      - name: Smoke test the live service
+      - name: Smoke test the live services
         id: smoke
         env:
           SERVICE_URL: ${{ steps.verify.outputs.url }}
+          RO_SERVICE_URL: ${{ steps.verify.outputs.ro_url }}
         # One retry before rolling back, so a transient network blip on the
-        # runner doesn't revert a good security fix.
+        # runner doesn't revert a good security fix. The read-only service must
+        # also ask Xero for exactly its read scopes.
         run: |
-          if ! node scripts/smoke-deploy.mjs "${SERVICE_URL}"; then
+          smoke() {
+            node scripts/smoke-deploy.mjs "${SERVICE_URL}" &&
+              SMOKE_EXPECT_READ_ONLY=1 node scripts/smoke-deploy.mjs "${RO_SERVICE_URL}"
+          }
+          if ! smoke; then
             echo "::warning::Smoke test failed; retrying once in 20s before rolling back."
             sleep 20
-            node scripts/smoke-deploy.mjs "${SERVICE_URL}"
+            smoke
           fi
 
-      # Only when the new revision actually took traffic (update succeeded) and a
-      # later check failed; if the revision never became ready, Cloud Run already
-      # left traffic on the old one. Redeploys the previous IMAGE rather than
-      # pinning traffic with update-traffic --to-revisions: a pin would leave
-      # every later deploy's revision at 0% and fail the 100%-traffic check above.
-      - name: Roll back to the previous image
+      # Only when the new revision actually took traffic (update ran) and a later
+      # check failed; if the revision never became ready, Cloud Run already left
+      # traffic on the old one. Redeploys the previous IMAGE rather than pinning
+      # traffic with update-traffic --to-revisions: a pin would leave every later
+      # deploy's revision at 0% and fail the 100%-traffic check above.
+      # Goes through the same guarded tofu apply, so infra/ stays the only thing that changes
+      # the services, and each service goes back to the image IT last ran (`image` and
+      # `ro_image`). xero-mcp-ro with no earlier image of its own (its first deploy) stays on
+      # the new one: the old xero-mcp image predates read-only mode and would not start.
+      - name: Roll back to the previous images
         id: rollback
-        if: ${{ failure() && steps.update.outcome == 'success' && steps.prev.outputs.image != '' }}
+        # Also after a failed apply: it may have changed one service and not the other.
+        if: ${{ failure() && steps.update.outcome != 'skipped' && steps.prev.outputs.image != '' }}
         env:
           PREV_IMAGE: ${{ steps.prev.outputs.image }}
+          PREV_RO_IMAGE: ${{ steps.prev.outputs.ro_image }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
         run: |
+          set -o pipefail
+          shopt -s inherit_errexit
+          NEW_IMAGE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT}/${ARTIFACT_REPO}/${IMAGE_NAME}@${DIGEST}"
+          RO_TARGET="${PREV_RO_IMAGE:-${NEW_IMAGE}}"
           echo "::warning::Rolling ${SERVICE_NAME} back to ${PREV_IMAGE}"
-          gcloud run services update "${SERVICE_NAME}" \
-            --project="${GCP_PROJECT}" \
-            --region="${GCP_REGION}" \
-            --image="${PREV_IMAGE}" \
-            --quiet
-          SERVICE_URL=$(gcloud run services describe "${SERVICE_NAME}" \
-            --project="${GCP_PROJECT}" \
-            --region="${GCP_REGION}" \
-            --format=json | jq -r '((.spec.template.spec.containers[0].env // []) | map(select(.name == "PUBLIC_URL")) | .[0].value) // .status.url')
-          if ! node scripts/smoke-deploy.mjs "${SERVICE_URL}"; then
-            echo "::error::Rolled back to ${PREV_IMAGE}, but the smoke test still fails. Manual attention needed."
-            exit 1
+          if [ -n "${PREV_RO_IMAGE}" ]; then
+            echo "::warning::Rolling ${RO_SERVICE_NAME} back to ${PREV_RO_IMAGE}"
+          else
+            echo "::warning::${RO_SERVICE_NAME} has no earlier image of its own; skipping its rollback (it stays on ${NEW_IMAGE})."
           fi
-          echo "::error::Deploy failed its checks and was rolled back to ${PREV_IMAGE}."
+          (cd infra && tofu plan -input=false -no-color -out=rollback.out \
+              -var "image=${PREV_IMAGE}" -var "ro_image=${RO_TARGET}" &&
+            tofu show -json rollback.out > rollback.json &&
+            node ../.github/scripts/check-tofu-plan.mjs rollback.json &&
+            tofu apply -input=false -no-color rollback.out)
+          public_url() {
+            gcloud run services describe "$1" --project="${GCP_PROJECT}" --region="${GCP_REGION}" --format=json |
+              jq -r '((.spec.template.spec.containers[0].env // []) | map(select(.name == "PUBLIC_URL")) | .[0].value) // .status.url'
+          }
+          SERVICE_URL=$(public_url "${SERVICE_NAME}")
+          RO_SERVICE_URL=$(public_url "${RO_SERVICE_NAME}")
+          FAILED=""
+          if ! node scripts/smoke-deploy.mjs "${SERVICE_URL}"; then
+            echo "::error::Rolled ${SERVICE_NAME} back to ${PREV_IMAGE}, but its smoke test still fails. Manual attention needed."
+            FAILED=1
+          fi
+          if ! SMOKE_EXPECT_READ_ONLY=1 node scripts/smoke-deploy.mjs "${RO_SERVICE_URL}"; then
+            if [ -n "${PREV_RO_IMAGE}" ]; then
+              echo "::error::Rolled ${RO_SERVICE_NAME} back to ${PREV_RO_IMAGE}, but its smoke test still fails. Manual attention needed."
+            else
+              echo "::error::${RO_SERVICE_NAME} fails its smoke on ${NEW_IMAGE} and has no earlier image to go back to. Manual attention needed."
+            fi
+            FAILED=1
+          fi
+          [ -z "${FAILED}" ] || exit 1
+          echo "::error::Deploy failed its checks and was rolled back."
+
+      # The JSON keys from before federation: this deploy signed in without one, so delete
+      # them. Idempotent. The account may list and delete its own keys, never create one.
+      - name: Delete the deploy account's old keys
+        env:
+          SA: xero-mcp-deployer@internal-mcps-496022.iam.gserviceaccount.com
+        run: |
+          # Listed into a variable first, so a failed listing stops the step.
+          keys=$(gcloud iam service-accounts keys list --iam-account="$SA" --managed-by=user --format='value(name.basename())')
+          for key in $keys; do
+            gcloud iam service-accounts keys delete "$key" --iam-account="$SA" --quiet
+          done
+          echo "Old keys deleted: ${keys:-none}"
 
       - name: Rollout summary
         if: always()
@@ -306,15 +445,21 @@ jobs:
           SMOKE: ${{ steps.smoke.outcome }}
           ROLLBACK: ${{ steps.rollback.outcome }}
           PREV_IMAGE: ${{ steps.prev.outputs.image }}
+          PREV_RO_IMAGE: ${{ steps.prev.outputs.ro_image }}
+          RO_IMAGE: ${{ steps.update.outputs.ro_image }}
+          DIGEST: ${{ needs.build-and-push.outputs.digest }}
         run: |
           {
             echo "## Rollout"
             echo ""
-            echo "- **Service:** \`${SERVICE_NAME}\`"
+            echo "- **Services:** \`${SERVICE_NAME}\`, \`${RO_SERVICE_NAME}\`"
             echo "- **Image:** \`${IMAGE}\`"
+            if [ -n "${RO_IMAGE}" ] && [[ "${RO_IMAGE}" != *"@${DIGEST}" ]]; then
+              echo "- **${RO_SERVICE_NAME} kept on:** \`${RO_IMAGE}\` (manual run with image_tag)"
+            fi
             echo "- **Smoke test:** ${SMOKE}"
             if [ "${ROLLBACK}" != "skipped" ]; then
-              echo "- **Rolled back to:** \`${PREV_IMAGE}\` (${ROLLBACK})"
+              echo "- **Rolled back (${ROLLBACK}):** \`${SERVICE_NAME}\` to \`${PREV_IMAGE}\`, \`${RO_SERVICE_NAME}\` to \`${PREV_RO_IMAGE:-the new image (no earlier image of its own)}\`"
             fi
             echo "- **Status:** ${JOB_STATUS}"
           } >> "$GITHUB_STEP_SUMMARY"

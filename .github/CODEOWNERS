@@ -1,3 +1,9 @@
 # Added by swiftotter/vulnerability-manager. Changes to workflows and the dependency gate need the
 # security team's review. Merge this into the repo's existing CODEOWNERS if it has one.
 /.github/ @swiftotter/security
+
+# Everything that runs holding the deploy account's credentials, or decides what it may do:
+# infra/ (planned and applied on merge), the smoke script deploy.yaml runs after signing in,
+# and the one-time setup of the CI accounts.
+/infra/ @swiftotter/security
+/scripts/smoke-deploy.mjs @swiftotter/security

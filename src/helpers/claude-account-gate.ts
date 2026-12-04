@@ -77,7 +77,7 @@ const loadXeroEmail: XeroEmailLoader = async () => {
 
 function xeroUserId(): string {
   const secretName = process.env.XERO_REFRESH_TOKEN_SECRET_NAME ?? "";
-  const marker = "xero-refresh-token-";
+  const marker = process.env.XERO_REFRESH_TOKEN_SECRET_PREFIX || "xero-refresh-token-";
   const at = secretName.lastIndexOf(marker);
   return at >= 0 ? secretName.slice(at + marker.length) : "unknown";
 }

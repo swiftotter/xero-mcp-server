@@ -105,6 +105,9 @@ function startLocalServer() {
     GCE_METADATA_HOST: "127.0.0.1:9", // closed port: GCP's credential server is unreachable, as on any
     // machine without Google credentials (with the empty HOME above, there are none to find)
     MCP_SERVER_ENTRYPOINT: join(ROOT, "dist", "index.js"), // the real per-user child
+    // The revocation check reads Secret Manager and fails closed without Google credentials, which this
+    // test deliberately has none of. The entrypoint refuses this switch on Cloud Run.
+    MCP_REVOCATION_CHECK: "disabled-for-local-testing",
     ...FAKE,
   };
   const child = spawn(process.execPath, [join(ROOT, "dist", "cloud-run-entrypoint.js")], {
