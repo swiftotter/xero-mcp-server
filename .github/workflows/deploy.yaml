@@ -92,6 +92,10 @@ jobs:
       # The pushed digest is captured locally via docker inspect — the deploy
       # SA cannot call `gcloud artifacts docker images describe` (it drags in
       # containeranalysis.occurrences.list, which the SA lacks by design).
+      # No provenance or SBOM attestations: with them, BuildKit pushes a manifest
+      # list, docker inspect reports the list's digest, and Cloud Run records the
+      # amd64 image's digest inside it, so "Verify rollout" never matches and
+      # every deploy rolls back. One platform, one manifest, one digest.
       - name: Build and push image
         if: ${{ inputs.image_tag == '' }}
         id: push
@@ -99,7 +103,8 @@ jobs:
           IMAGE: ${{ steps.image-ref.outputs.image }}
           IMAGE_LATEST: ${{ steps.image-ref.outputs.image_latest }}
         run: |
-          docker build --platform linux/amd64 -t "${IMAGE}" -t "${IMAGE_LATEST}" .
+          docker build --platform linux/amd64 --provenance=false --sbom=false \
+            -t "${IMAGE}" -t "${IMAGE_LATEST}" .
           docker push "${IMAGE}"
           docker push "${IMAGE_LATEST}"
           PUSHED=$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}")
